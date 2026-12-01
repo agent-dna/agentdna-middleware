@@ -1922,6 +1922,7 @@ func (h *Handler) UsersList(c *gin.Context) {
 	for _, u := range users {
 		list = append(list, gin.H{
 			"userID":           u.UserDID,
+			"email":            u.Email, // pass to /user-info?email=
 			"userName":         u.UserName,
 			"createdAt":        u.CreatedAt,
 			"totalIntents":     u.TotalIntents,
@@ -2838,40 +2839,69 @@ func agentStatus(score float64, totalInteractions int) string {
 // active, instead of either keeping the request pending.
 const userInfoTimeout = 7 * time.Second
 
+// UserInfo is an org user's profile, addressed by email (?email=), which
+// every user has, even before their first DID. ?userID= (any one of their
+// DIDs) still works for links that only have a DID. Admins may open any user
+// in the org, and a user only their own profile.
 func (h *Handler) UserInfo(c *gin.Context) {
 	orgID := c.GetString(CtxOrgID)
 
-	userID := c.Query("userID")
-	if userID == "" {
-		c.JSON(http.StatusBadRequest, Response{Status: false, Message: "userID is required"})
+	email := strings.TrimSpace(c.Query("email"))
+	userDID := strings.TrimSpace(c.Query("userID"))
+	if email == "" && userDID == "" {
+		c.JSON(http.StatusBadRequest, Response{Status: false, Message: "email is required"})
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(c.Request.Context(), userInfoTimeout)
 	defer cancel()
 
-	user, err := h.db.GetUserDetail(ctx, userID, orgID)
-	if err != nil {
-		if ctx.Err() != nil {
+	if email == "" {
+		e, err := h.db.GetUserEmailByDID(ctx, userDID)
+		if errors.Is(err, sql.ErrNoRows) {
+			c.JSON(http.StatusNotFound, Response{Status: false, Message: "user not found"})
+			return
+		}
+		if err != nil {
 			accountInfoError(ctx, c, "user", err)
 			return
 		}
-		c.JSON(http.StatusNotFound, Response{Status: false, Message: "user not found"})
+		email = e
+	}
+
+	if !c.GetBool(CtxIsAdmin) && email != c.GetString(CtxEmail) {
+		c.JSON(http.StatusForbidden, Response{Status: false, Message: "not authorized"})
 		return
 	}
 
-	// Revoked / whitelisted state lives on the admin server. It is asked while
-	// the queries below run. If it can't be reached in time the profile still
-	// renders, with the user shown as not active.
+	user, err := h.db.GetUserDetail(ctx, email, orgID)
+	if errors.Is(err, sql.ErrNoRows) {
+		c.JSON(http.StatusNotFound, Response{Status: false, Message: "user not found"})
+		return
+	}
+	if err != nil {
+		accountInfoError(ctx, c, "user", err)
+		return
+	}
+
+	// Revoked / whitelisted state lives on the admin server, keyed by the
+	// user's DID. It is asked while the queries below run. If it can't be
+	// reached in time the profile still renders, with the user shown as not
+	// active. A user with no DID yet was never registered there, so is not
+	// active either.
 	status := make(chan bool, 1)
-	go func() {
-		active, err := h.adminUserStatus(ctx, userID)
-		if err != nil {
-			log.Printf("[UserInfo] admin user status user_id=%s err=%v", userID, err)
-		}
-		status <- active
-	}()
-	h.writeAccountInfo(ctx, c, orgID, userID, user, status)
+	if user.UserDID == "" {
+		status <- false
+	} else {
+		go func() {
+			active, err := h.adminUserStatus(ctx, user.UserDID)
+			if err != nil {
+				log.Printf("[UserInfo] admin user status user_id=%s err=%v", user.UserDID, err)
+			}
+			status <- active
+		}()
+	}
+	h.writeAccountInfo(ctx, c, orgID, user.UserDID, user, status)
 }
 
 // AdminInfo is UserInfo for an admin, addressed by DID in the path. The
@@ -3081,6 +3111,7 @@ func (h *Handler) writeAccountInfo(ctx context.Context, c *gin.Context, orgID, u
 	userData := gin.H{
 		"userID":              user.UserDID,
 		"dids":                user.DIDs,
+		"email":               user.UserName, // UserName holds the account's email
 		"userName":            user.UserName,
 		"displayName":         user.DisplayName,
 		"createdAt":           user.CreatedAt.UTC().Format(time.RFC3339),

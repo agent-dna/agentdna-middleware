@@ -748,6 +748,7 @@ func (d *DB) GetUsersByOrg(orgID string, limit, offset int) ([]*UserDetailRecord
 	rows, err := d.conn.Query(`
 		SELECT
 			COALESCE(u.did, ''),
+			u.email,
 			COALESCE(u.name, ''),
 			COALESCE(u.created_at, NOW()),
 			COUNT(DISTINCT ni.intent_id)                                                AS total_intents,
@@ -770,7 +771,7 @@ func (d *DB) GetUsersByOrg(orgID string, limit, offset int) ([]*UserDetailRecord
 	var result []*UserDetailRecord
 	for rows.Next() {
 		r := &UserDetailRecord{}
-		if err := rows.Scan(&r.UserDID, &r.UserName, &r.CreatedAt,
+		if err := rows.Scan(&r.UserDID, &r.Email, &r.UserName, &r.CreatedAt,
 			&r.TotalIntents, &r.TotalThreats, &r.AccessAgentCount); err != nil {
 			return nil, err
 		}
@@ -2843,10 +2844,14 @@ func (d *DB) GetToolInfo(toolDID, orgID string) (*ToolRecord, error) {
 	return r, nil
 }
 
+// CountInteractionsByTool counts the tool's interactions in both directions
+// (called by an agent, or responding as initiator), matching the
+// totalInteractions that GetToolByNameOrDID and GetToolsByOrg report.
 func (d *DB) CountInteractionsByTool(toolDID, orgID string) (int, error) {
 	var total int
 	err := d.conn.QueryRow(`
-		SELECT COUNT(*) FROM new_interactions WHERE interacted_to_did = $1 AND organization_id = $2`,
+		SELECT COUNT(*) FROM new_interactions
+		WHERE (interacted_to_did = $1 OR initiator_did = $1) AND organization_id = $2`,
 		toolDID, orgID,
 	).Scan(&total)
 	return total, err
@@ -2860,7 +2865,7 @@ func (d *DB) GetInteractionsByTool(toolDID, orgID string, limit, offset int) ([]
 		       COALESCE(type, ''), COALESCE(direction, ''), threat, intent_id, time, COALESCE(message, ''),
 		       COALESCE(signature, ''), COALESCE(threat_id, ''), warning_codes
 		FROM new_interactions
-		WHERE interacted_to_did = $1 AND organization_id = $2
+		WHERE (interacted_to_did = $1 OR initiator_did = $1) AND organization_id = $2
 		ORDER BY time DESC
 		LIMIT $3 OFFSET $4`,
 		toolDID, orgID, limit, offset,
@@ -3288,30 +3293,34 @@ const ownerAgentFilter = `
         )
     )`
 
-func (d *DB) GetUserDetail(ctx context.Context, userDID, orgID string) (*UserInfoRecord, error) {
+// GetUserDetail loads the org user with this email (new_org_users' primary
+// key, set even before the user's first DID) in orgID, or sql.ErrNoRows. The
+// match is exact. Activity covers every DID the user holds. A user with no
+// real DID yet has none, and their UserDID is "".
+func (d *DB) GetUserDetail(ctx context.Context, email, orgID string) (*UserInfoRecord, error) {
 	r := &UserInfoRecord{}
 	var lastAt sql.NullTime
 	err := d.conn.QueryRowContext(ctx, `
 		SELECT
 			COALESCE(u.did, ''),
 			COALESCE((SELECT dids FROM user_dids WHERE email = u.email), '{}'),
-			COALESCE(u.email, ''),
+			u.email,
 			COALESCE(u.name, ''),
 			COALESCE(u.created_at, NOW()),
 			(SELECT COUNT(*) FROM json_array_elements_text(COALESCE(u.agent_access_list,'[]')::json)) AS access_agent_count,
-			(SELECT COUNT(*) FROM new_interactions WHERE organization_id = $2 AND initiator_did IN (SELECT user_did_set($1))) AS total_interactions,
-			(SELECT COUNT(*) FROM new_interactions WHERE organization_id = $2 AND initiator_did IN (SELECT user_did_set($1)) AND threat = 1) AS total_threats,
-			(SELECT COUNT(*) FROM new_intents WHERE organization_id = $2 AND initiator_did IN (SELECT user_did_set($1))) AS total_intents,
+			(SELECT COUNT(*) FROM new_interactions WHERE organization_id = $2 AND initiator_did IN (SELECT user_did_set(u.did))) AS total_interactions,
+			(SELECT COUNT(*) FROM new_interactions WHERE organization_id = $2 AND initiator_did IN (SELECT user_did_set(u.did)) AND threat = 1) AS total_threats,
+			(SELECT COUNT(*) FROM new_intents WHERE organization_id = $2 AND initiator_did IN (SELECT user_did_set(u.did))) AS total_intents,
 			(SELECT COUNT(DISTINCT a.did) FROM new_agents a
 			 WHERE a.organization_id = $2
-			   AND (a.deployer_did IN (SELECT user_did_set($1))
+			   AND (a.deployer_did IN (SELECT user_did_set(u.did))
 			        OR a.did IN (SELECT agent_did FROM new_requests
-			                     WHERE creator_did IN (SELECT user_did_set($1)) AND request_type = 'deploy_agent' AND status = 'approved'))
+			                     WHERE creator_did IN (SELECT user_did_set(u.did)) AND request_type = 'deploy_agent' AND status = 'approved'))
 			) AS total_agents_owned,
-			(SELECT MAX(i.time) FROM new_interactions i WHERE i.organization_id = $2 AND i.initiator_did IN (SELECT user_did_set($1))) AS last_active
+			(SELECT MAX(i.time) FROM new_interactions i WHERE i.organization_id = $2 AND i.initiator_did IN (SELECT user_did_set(u.did))) AS last_active
 		FROM new_org_users u
-		WHERE u.email = (SELECT email FROM user_dids WHERE dids @> ARRAY[$1::text])`,
-		userDID, orgID,
+		WHERE u.email = $1 AND u.organization_id = $2`,
+		email, orgID,
 	).Scan(
 		&r.UserDID, pq.Array(&r.DIDs), &r.UserName, &r.DisplayName, &r.CreatedAt,
 		&r.AccessAgentCount, &r.TotalInteractions, &r.TotalThreats, &r.TotalIntents,
@@ -3320,11 +3329,24 @@ func (d *DB) GetUserDetail(ctx context.Context, userDID, orgID string) (*UserInf
 	if err != nil {
 		return nil, err
 	}
+	if IsPlaceholderDID(r.UserDID) {
+		r.UserDID = ""
+	}
 	if lastAt.Valid {
 		r.LastActive = &lastAt.Time
 		r.IsActive = true
 	}
 	return r, nil
+}
+
+// GetUserEmailByDID returns the email of the org user holding did, any one of
+// their DIDs, or sql.ErrNoRows.
+func (d *DB) GetUserEmailByDID(ctx context.Context, did string) (string, error) {
+	var email string
+	err := d.conn.QueryRowContext(ctx,
+		`SELECT email FROM user_dids WHERE dids @> ARRAY[$1::text]`, did,
+	).Scan(&email)
+	return email, err
 }
 
 // GetAdminDetail is GetUserDetail for an admin, read from new_admins. An

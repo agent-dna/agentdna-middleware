@@ -58,6 +58,7 @@ type AgentDetailRecord struct {
 
 type UserDetailRecord struct {
 	UserDID          string
+	Email            string // the key /user-info looks the user up by
 	UserName         string
 	CreatedAt        time.Time
 	TotalIntents     int
