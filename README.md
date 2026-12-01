@@ -383,7 +383,7 @@ Top 5 and bottom 5 agents by interaction volume (independently paginated).
   "data": {
     "usersList": [
       {
-        "userID": "...", "userName": "...", "createdAt": "...",
+        "userID": "...", "email": "alice@myorg.com", "userName": "...", "createdAt": "...",
         "totalIntents": 15, "totalThreats": 2, "accessAgentCount": 3
       }
     ],

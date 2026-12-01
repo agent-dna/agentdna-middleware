@@ -269,7 +269,7 @@ helper above:
 // GET with query params
 const metrics   = await api(`/home-metrics?page=1`);
 const intents   = await api(`/intent-list?page=2`);
-const userInfo  = await api(`/user-info?userID=${encodeURIComponent(did)}`);
+const userInfo  = await api(`/user-info?email=${encodeURIComponent(email)}`);
 const graph     = await api(`/observability-user-flow?userDID=${encodeURIComponent(did)}`);
 
 // POST JSON

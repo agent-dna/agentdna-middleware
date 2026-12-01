@@ -105,12 +105,12 @@ Full decoded policy text for one historical update.
 
 **GET /users-list** — `UsersList`
 Paginated org user roster (admin view).
-- `usersList[]`: `userID, userName, createdAt, totalIntents, totalThreats, accessAgentCount`
+- `usersList[]`: `userID, email, userName, createdAt, totalIntents, totalThreats, accessAgentCount` (`email` is what `/user-info` takes; `userID` is `""`/`none`/`default-id` for a user with no DID yet)
 - `total, page, pageSize, totalPages`
 
-**GET /user-info?userID=** — `UserInfo`
-Single-user detail page with nested paginated sub-resources.
-- `user`: `userID, userName, displayName, createdAt, lastActive, isActive, accessAgentCount, totalInteractions, totalThreats, totalIntents, totalAgentsDeployed`
+**GET /user-info?email=** — `UserInfo`
+Single-user detail page with nested paginated sub-resources. The user is addressed by `email` (exact match, as `/users-list` returns it); `?userID=<any one of their DIDs>` is still accepted as a fallback. Admins may open any user in the org; a user only their own profile (`403` otherwise). `404` when no such user is in the org.
+- `user`: `userID` (newest DID, `""` before the first), `dids, email, userName, displayName, createdAt, lastActive, isActive, status, accessAgentCount, totalInteractions, totalThreats, totalIntents, totalAgentsDeployed`
 - `interactions.list[]`: `interactionID, from, fromName, to, toName, type, threat, threatID, intentID, message, signature, provenanceRecordID, time` (+ pagination)
 - `intents.list[]`: full intent fields, see `buildIntentList` (+ pagination)
 - `threats.list[]`: `interactionID, from, fromName, to, toName, type, threat, intentID, message, signature, provenanceRecordID, time` (+ pagination)
