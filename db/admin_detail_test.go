@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"os"
 	"reflect"
 	"testing"
@@ -58,7 +59,7 @@ func TestAdminDetailGroupsDIDsByUsername(t *testing.T) {
 
 	// Looked up by the newer DID, the older DID's activity still counts, and
 	// an empty org lists it across every org.
-	n, err := d.CountInteractionsByUser("admin-new", "")
+	n, err := d.CountInteractionsByUser(context.Background(), "admin-new", "")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -512,16 +513,104 @@ func (d *DB) GetTopAgentsByUser(userDID, orgID string, limit, offset int) ([]*Ag
 	return result, nil
 }
 
-func (d *DB) CountIntentsByUser(userDID, orgID string) (int, error) {
+func (d *DB) CountIntentsByUser(ctx context.Context, userDID, orgID string) (int, error) {
 	var total int
-	err := d.conn.QueryRow(userScopeIntentsCTE+`SELECT COUNT(*) FROM user_intents`,
+	err := d.conn.QueryRowContext(ctx, userScopeIntentsCTE+`SELECT COUNT(*) FROM user_intents`,
 		userDID, orgID,
 	).Scan(&total)
 	return total, err
 }
 
-func (d *DB) GetIntentsByUser(userDID, orgID string, limit, offset int) ([]*IntentRecord, error) {
-	rows, err := d.conn.Query(userScopeIntentsCTE+`
+// IntentFilter narrows an intent listing by incidents. It is applied in SQL
+// before LIMIT/OFFSET, so paging and totals cover the filtered set. An
+// incident is an interaction with threat = 1: the same rows an intent's
+// threatCount counts, so the filter and the listed counts always agree.
+type IntentFilter string
+
+const (
+	IntentFilterAll     IntentFilter = ""        // every intent
+	IntentFilterThreats IntentFilter = "threats" // at least one incident
+	IntentFilterSafe    IntentFilter = "safe"    // no incidents
+)
+
+// ParseIntentFilter reads the ?filter= query value. "" and "all" mean no
+// filter; ok is false for anything else.
+func ParseIntentFilter(raw string) (f IntentFilter, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "all":
+		return IntentFilterAll, true
+	case "threats":
+		return IntentFilterThreats, true
+	case "safe":
+		return IntentFilterSafe, true
+	}
+	return IntentFilterAll, false
+}
+
+// sql is the condition f adds to a query over new_intents ni, starting with
+// AND ("" for IntentFilterAll).
+func (f IntentFilter) sql() string {
+	const hasIncident = `EXISTS (SELECT 1 FROM new_interactions fi WHERE fi.intent_id = ni.intent_id AND fi.threat = 1)`
+	switch f {
+	case IntentFilterThreats:
+		return ` AND ` + hasIncident
+	case IntentFilterSafe:
+		return ` AND NOT ` + hasIncident
+	}
+	return ""
+}
+
+// IntentCounts describes every intent in a listing's scope (the org for an
+// admin, the user's visible intents otherwise), whatever filter is applied.
+type IntentCounts struct {
+	All           int // intents
+	WithIncidents int // intents with at least one incident
+	Incidents     int // incidents (interactions with threat = 1) across all of them
+}
+
+// Total is how many intents filter f leaves, i.e. the listing's total.
+func (c IntentCounts) Total(f IntentFilter) int {
+	switch f {
+	case IntentFilterThreats:
+		return c.WithIncidents
+	case IntentFilterSafe:
+		return c.All - c.WithIncidents
+	}
+	return c.All
+}
+
+// intentCountsSelect counts the intents ni of a scope and their incidents.
+// The caller appends the WHERE clause that picks the scope.
+const intentCountsSelect = `
+	SELECT COUNT(*),
+	       COUNT(*) FILTER (WHERE COALESCE(t.n, 0) > 0),
+	       COALESCE(SUM(t.n), 0)
+	FROM new_intents ni
+	LEFT JOIN (SELECT intent_id, COUNT(*) AS n FROM new_interactions
+	           WHERE threat = 1 GROUP BY intent_id) t ON t.intent_id = ni.intent_id
+`
+
+// IntentCountsByOrg returns the intent and incident counts of a whole org.
+func (d *DB) IntentCountsByOrg(ctx context.Context, orgID string) (IntentCounts, error) {
+	var c IntentCounts
+	err := d.conn.QueryRowContext(ctx, intentCountsSelect+`WHERE ni.organization_id = $1`, orgID).
+		Scan(&c.All, &c.WithIncidents, &c.Incidents)
+	return c, err
+}
+
+// IntentCountsByUser returns the intent and incident counts of the intents
+// userDID may see (the same scope as GetIntentsByUser).
+func (d *DB) IntentCountsByUser(ctx context.Context, userDID, orgID string) (IntentCounts, error) {
+	var c IntentCounts
+	err := d.conn.QueryRowContext(ctx, userScopeIntentsCTE+intentCountsSelect+
+		`WHERE ni.intent_id IN (SELECT intent_id FROM user_intents)`,
+		userDID, orgID,
+	).Scan(&c.All, &c.WithIncidents, &c.Incidents)
+	return c, err
+}
+
+func (d *DB) GetIntentsByUser(ctx context.Context, userDID, orgID string, filter IntentFilter, limit, offset int) ([]*IntentRecord, error) {
+	rows, err := d.conn.QueryContext(ctx, userScopeIntentsCTE+`
 		SELECT ni.intent_id, ni.initiator_did,
 		       COALESCE(NULLIF(u.name, ''), NULLIF(ag_init.name, ''), NULLIF(ni.initiator_name, ''), ''),
 		       COALESCE(ni.organization_id, ''),
@@ -543,7 +632,7 @@ func (d *DB) GetIntentsByUser(userDID, orgID string, limit, offset int) ([]*Inte
 		LEFT JOIN new_interactions i ON i.intent_id = ni.intent_id
 		LEFT JOIN new_agents a ON a.did = i.interacted_to_did
 		LEFT JOIN new_tools t ON t.did = i.interacted_to_did
-		WHERE ni.intent_id IN (SELECT intent_id FROM user_intents)
+		WHERE ni.intent_id IN (SELECT intent_id FROM user_intents)`+filter.sql()+`
 		GROUP BY ni.intent_id, u.name, ag_init.name
 		ORDER BY ni.started_at DESC
 		LIMIT $3 OFFSET $4`,
@@ -585,9 +674,9 @@ func (d *DB) GetIntentsByUser(userDID, orgID string, limit, offset int) ([]*Inte
 	return result, nil
 }
 
-func (d *DB) CountInteractionsByUser(userDID, orgID string) (int, error) {
+func (d *DB) CountInteractionsByUser(ctx context.Context, userDID, orgID string) (int, error) {
 	var total int
-	err := d.conn.QueryRow(userScopeIntentsCTE+`
+	err := d.conn.QueryRowContext(ctx, userScopeIntentsCTE+`
 		SELECT COUNT(*) FROM new_interactions
 		WHERE ($2 = '' OR organization_id = $2) AND intent_id IN (SELECT intent_id FROM user_intents)`,
 		userDID, orgID,
@@ -595,8 +684,8 @@ func (d *DB) CountInteractionsByUser(userDID, orgID string) (int, error) {
 	return total, err
 }
 
-func (d *DB) GetInteractionsByUser(userDID, orgID string, limit, offset int) ([]*InteractionRecord, error) {
-	rows, err := d.conn.Query(userScopeIntentsCTE+`
+func (d *DB) GetInteractionsByUser(ctx context.Context, userDID, orgID string, limit, offset int) ([]*InteractionRecord, error) {
+	rows, err := d.conn.QueryContext(ctx, userScopeIntentsCTE+`
 		SELECT interaction_id,
 		       initiator_did, COALESCE(initiator_name, ''),
 		       interacted_to_did, COALESCE(interacted_to_name, ''),
@@ -615,9 +704,9 @@ func (d *DB) GetInteractionsByUser(userDID, orgID string, limit, offset int) ([]
 	return scanInteractionNewRows(rows)
 }
 
-func (d *DB) CountThreatsByUser(userDID, orgID string) (int, error) {
+func (d *DB) CountThreatsByUser(ctx context.Context, userDID, orgID string) (int, error) {
 	var total int
-	err := d.conn.QueryRow(userScopeIntentsCTE+`
+	err := d.conn.QueryRowContext(ctx, userScopeIntentsCTE+`
 		SELECT COUNT(*) FROM new_interactions
 		WHERE threat = 1 AND intent_id IN (SELECT intent_id FROM user_intents)`,
 		userDID, orgID,
@@ -625,8 +714,8 @@ func (d *DB) CountThreatsByUser(userDID, orgID string) (int, error) {
 	return total, err
 }
 
-func (d *DB) GetThreatsByUser(userDID, orgID string, limit, offset int) ([]*InteractionRecord, error) {
-	rows, err := d.conn.Query(userScopeIntentsCTE+`
+func (d *DB) GetThreatsByUser(ctx context.Context, userDID, orgID string, limit, offset int) ([]*InteractionRecord, error) {
+	rows, err := d.conn.QueryContext(ctx, userScopeIntentsCTE+`
 		SELECT ni.interaction_id,
 		       ni.initiator_did, COALESCE(ni.initiator_name, ''),
 		       ni.interacted_to_did, COALESCE(ni.interacted_to_name, ''),
@@ -2160,16 +2249,8 @@ func (d *DB) GetInteractionsByAgent(agentDID string, limit, offset int) ([]*Inte
 	return scanInteractionNewRows(rows)
 }
 
-func (d *DB) CountIntentsByOrg(orgID string) (int, error) {
-	var total int
-	err := d.conn.QueryRow(
-		`SELECT COUNT(*) FROM new_intents WHERE organization_id = $1`, orgID,
-	).Scan(&total)
-	return total, err
-}
-
-func (d *DB) GetIntentsByOrg(orgID string, limit, offset int) ([]*IntentRecord, error) {
-	rows, err := d.conn.Query(`
+func (d *DB) GetIntentsByOrg(ctx context.Context, orgID string, filter IntentFilter, limit, offset int) ([]*IntentRecord, error) {
+	rows, err := d.conn.QueryContext(ctx, `
 		SELECT ni.intent_id, ni.initiator_did,
 		       COALESCE(NULLIF(u.name, ''), NULLIF(ag_init.name, ''), NULLIF(ni.initiator_name, ''), ''),
 		       COALESCE(ni.organization_id, ''),
@@ -2191,7 +2272,7 @@ func (d *DB) GetIntentsByOrg(orgID string, limit, offset int) ([]*IntentRecord, 
 		LEFT JOIN new_interactions i ON i.intent_id = ni.intent_id
 		LEFT JOIN new_agents a ON a.did = i.interacted_to_did
 		LEFT JOIN new_tools t ON t.did = i.interacted_to_did
-		WHERE ni.organization_id = $1
+		WHERE ni.organization_id = $1`+filter.sql()+`
 		GROUP BY ni.intent_id, u.name, ag_init.name
 		ORDER BY ni.started_at DESC
 		LIMIT $2 OFFSET $3`,
@@ -3207,10 +3288,10 @@ const ownerAgentFilter = `
         )
     )`
 
-func (d *DB) GetUserDetail(userDID, orgID string) (*UserInfoRecord, error) {
+func (d *DB) GetUserDetail(ctx context.Context, userDID, orgID string) (*UserInfoRecord, error) {
 	r := &UserInfoRecord{}
 	var lastAt sql.NullTime
-	err := d.conn.QueryRow(`
+	err := d.conn.QueryRowContext(ctx, `
 		SELECT
 			COALESCE(u.did, ''),
 			COALESCE((SELECT dids FROM user_dids WHERE email = u.email), '{}'),
@@ -3289,9 +3370,9 @@ func (d *DB) GetAdminDetail(adminDID string) (*UserInfoRecord, error) {
 	return r, nil
 }
 
-func (d *DB) CountAgentsByOwner(userDID, orgID string) (int, error) {
+func (d *DB) CountAgentsByOwner(ctx context.Context, userDID, orgID string) (int, error) {
 	var total int
-	err := d.conn.QueryRow(`
+	err := d.conn.QueryRowContext(ctx, `
 		SELECT COUNT(DISTINCT a.did) FROM new_agents a
 		WHERE `+ownerAgentFilter,
 		userDID, orgID,
@@ -3299,8 +3380,8 @@ func (d *DB) CountAgentsByOwner(userDID, orgID string) (int, error) {
 	return total, err
 }
 
-func (d *DB) GetAgentsByOwner(userDID, orgID string, limit, offset int) ([]*UserAgentRecord, error) {
-	rows, err := d.conn.Query(`
+func (d *DB) GetAgentsByOwner(ctx context.Context, userDID, orgID string, limit, offset int) ([]*UserAgentRecord, error) {
+	rows, err := d.conn.QueryContext(ctx, `
 		SELECT
 			a.did,
 			COALESCE(NULLIF(a.name,''), ''),
@@ -3343,16 +3424,16 @@ const userAppsFrom = `
 		WHERE t.did <> '' AND ($2 = '' OR i.organization_id = $2)
 		  AND i.intent_id IN (SELECT intent_id FROM user_intents)`
 
-func (d *DB) CountAppsByUser(userDID, orgID string) (int, error) {
+func (d *DB) CountAppsByUser(ctx context.Context, userDID, orgID string) (int, error) {
 	var total int
-	err := d.conn.QueryRow(userScopeIntentsCTE+`SELECT COUNT(DISTINCT t.did)`+userAppsFrom,
+	err := d.conn.QueryRowContext(ctx, userScopeIntentsCTE+`SELECT COUNT(DISTINCT t.did)`+userAppsFrom,
 		userDID, orgID,
 	).Scan(&total)
 	return total, err
 }
 
-func (d *DB) GetAppsByUser(userDID, orgID string, limit, offset int) ([]*UserAppRecord, error) {
-	rows, err := d.conn.Query(userScopeIntentsCTE+`
+func (d *DB) GetAppsByUser(ctx context.Context, userDID, orgID string, limit, offset int) ([]*UserAppRecord, error) {
+	rows, err := d.conn.QueryContext(ctx, userScopeIntentsCTE+`
 		SELECT t.did, COALESCE(t.name, ''),
 		       COUNT(i.interaction_id) AS total_interactions,
 		       SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END),
@@ -3399,20 +3480,20 @@ type UserApplicationAccess struct {
 	Credentials     []UserApplicationCredential
 }
 
-func (d *DB) GetApplicationsAccessedByUser(userDID, orgID string) ([]*UserApplicationAccess, error) {
-	return d.getApplicationsAccessedByActor(userScopeIntentsCTE+`,
+func (d *DB) GetApplicationsAccessedByUser(ctx context.Context, userDID, orgID string) ([]*UserApplicationAccess, error) {
+	return d.getApplicationsAccessedByActor(ctx, userScopeIntentsCTE+`,
 		scoped_intents AS (SELECT intent_id FROM user_intents)`, userDID, orgID)
 }
 
-func (d *DB) GetApplicationsAccessedByAgent(agentDID, orgID string) ([]*UserApplicationAccess, error) {
-	return d.getApplicationsAccessedByActor(`WITH scoped_intents AS (
+func (d *DB) GetApplicationsAccessedByAgent(ctx context.Context, agentDID, orgID string) ([]*UserApplicationAccess, error) {
+	return d.getApplicationsAccessedByActor(ctx, `WITH scoped_intents AS (
 			SELECT DISTINCT intent_id FROM new_interactions
 			WHERE initiator_did = $1 AND ($2 = '' OR organization_id = $2)
 		)`, agentDID, orgID)
 }
 
-func (d *DB) getApplicationsAccessedByActor(intentScopeCTE, actorDID, orgID string) ([]*UserApplicationAccess, error) {
-	rows, err := d.conn.Query(intentScopeCTE+`,
+func (d *DB) getApplicationsAccessedByActor(ctx context.Context, intentScopeCTE, actorDID, orgID string) ([]*UserApplicationAccess, error) {
+	rows, err := d.conn.QueryContext(ctx, intentScopeCTE+`,
 		request_intents AS (
 			SELECT DISTINCT e.destination, e.credential_id, e.auth_method, e.request_id,
 			       i.intent_id, e.observed_at
@@ -4442,9 +4523,9 @@ const (
 	presentedByAgent = ` WHERE u.actor_did = $2`
 )
 
-func (d *DB) countCredentialsPresented(where, actorDID string) (int, error) {
+func (d *DB) countCredentialsPresented(ctx context.Context, where, actorDID string) (int, error) {
 	var total int
-	err := d.conn.QueryRow(credentialUsesCTE+`
+	err := d.conn.QueryRowContext(ctx, credentialUsesCTE+`
 		SELECT COUNT(DISTINCT u.credential_id) FROM uses u`+where,
 		"", actorDID,
 	).Scan(&total)
@@ -4453,8 +4534,8 @@ func (d *DB) countCredentialsPresented(where, actorDID string) (int, error) {
 
 // listCredentialsPresented returns a page of the credentials matching where,
 // most recently used first.
-func (d *DB) listCredentialsPresented(where, actorDID string, limit, offset int) ([]*PresentedCredential, error) {
-	rows, err := d.conn.Query(credentialUsesCTE+`
+func (d *DB) listCredentialsPresented(ctx context.Context, where, actorDID string, limit, offset int) ([]*PresentedCredential, error) {
+	rows, err := d.conn.QueryContext(ctx, credentialUsesCTE+`
 		SELECT u.credential_id,
 		       COALESCE((array_agg(u.auth_method ORDER BY u.used_at DESC NULLS LAST))[1], ''),
 		       array_agg(DISTINCT u.source ORDER BY u.source),
@@ -4487,25 +4568,25 @@ func (d *DB) listCredentialsPresented(where, actorDID string, limit, offset int)
 
 // CountCredentialsByUser counts the credentials presented by any DID of the
 // user holding userDID.
-func (d *DB) CountCredentialsByUser(userDID string) (int, error) {
-	return d.countCredentialsPresented(presentedByUser, userDID)
+func (d *DB) CountCredentialsByUser(ctx context.Context, userDID string) (int, error) {
+	return d.countCredentialsPresented(ctx, presentedByUser, userDID)
 }
 
 // GetCredentialsByUser returns a page of the credentials presented by any DID
 // of the user holding userDID, most recently used first.
-func (d *DB) GetCredentialsByUser(userDID string, limit, offset int) ([]*PresentedCredential, error) {
-	return d.listCredentialsPresented(presentedByUser, userDID, limit, offset)
+func (d *DB) GetCredentialsByUser(ctx context.Context, userDID string, limit, offset int) ([]*PresentedCredential, error) {
+	return d.listCredentialsPresented(ctx, presentedByUser, userDID, limit, offset)
 }
 
 // CountCredentialsByAgent counts the credentials agentDID presented.
-func (d *DB) CountCredentialsByAgent(agentDID string) (int, error) {
-	return d.countCredentialsPresented(presentedByAgent, agentDID)
+func (d *DB) CountCredentialsByAgent(ctx context.Context, agentDID string) (int, error) {
+	return d.countCredentialsPresented(ctx, presentedByAgent, agentDID)
 }
 
 // GetCredentialsByAgent returns a page of the credentials agentDID presented,
 // most recently used first.
-func (d *DB) GetCredentialsByAgent(agentDID string, limit, offset int) ([]*PresentedCredential, error) {
-	return d.listCredentialsPresented(presentedByAgent, agentDID, limit, offset)
+func (d *DB) GetCredentialsByAgent(ctx context.Context, agentDID string, limit, offset int) ([]*PresentedCredential, error) {
+	return d.listCredentialsPresented(ctx, presentedByAgent, agentDID, limit, offset)
 }
 
 // CredentialObserved reports whether credential id appears in any auth evidence.

@@ -703,6 +703,8 @@ func New(dsn string) *DB {
 	// request (org+time window, per-intent, per-DID-pair, per-initiator).
 	conn.Exec(`CREATE INDEX IF NOT EXISTS idx_interactions_org_time ON new_interactions (organization_id, time)`)
 	conn.Exec(`CREATE INDEX IF NOT EXISTS idx_interactions_intent_id ON new_interactions (intent_id)`)
+	// Incidents per intent: the intent-list threats/safe filter and its counts.
+	conn.Exec(`CREATE INDEX IF NOT EXISTS idx_interactions_threat_intent ON new_interactions (intent_id) WHERE threat = 1`)
 	conn.Exec(`CREATE INDEX IF NOT EXISTS idx_interactions_from_to ON new_interactions (initiator_did, interacted_to_did)`)
 	conn.Exec(`CREATE INDEX IF NOT EXISTS idx_intents_initiator ON new_intents (initiator_did)`)
 	// Auth evidence is matched to its interaction by signature (request_id).
