@@ -2844,10 +2844,14 @@ func (d *DB) GetToolInfo(toolDID, orgID string) (*ToolRecord, error) {
 	return r, nil
 }
 
+// CountInteractionsByTool counts the tool's interactions in both directions
+// (called by an agent, or responding as initiator), matching the
+// totalInteractions that GetToolByNameOrDID and GetToolsByOrg report.
 func (d *DB) CountInteractionsByTool(toolDID, orgID string) (int, error) {
 	var total int
 	err := d.conn.QueryRow(`
-		SELECT COUNT(*) FROM new_interactions WHERE interacted_to_did = $1 AND organization_id = $2`,
+		SELECT COUNT(*) FROM new_interactions
+		WHERE (interacted_to_did = $1 OR initiator_did = $1) AND organization_id = $2`,
 		toolDID, orgID,
 	).Scan(&total)
 	return total, err
@@ -2861,7 +2865,7 @@ func (d *DB) GetInteractionsByTool(toolDID, orgID string, limit, offset int) ([]
 		       COALESCE(type, ''), COALESCE(direction, ''), threat, intent_id, time, COALESCE(message, ''),
 		       COALESCE(signature, ''), COALESCE(threat_id, ''), warning_codes
 		FROM new_interactions
-		WHERE interacted_to_did = $1 AND organization_id = $2
+		WHERE (interacted_to_did = $1 OR initiator_did = $1) AND organization_id = $2
 		ORDER BY time DESC
 		LIMIT $3 OFFSET $4`,
 		toolDID, orgID, limit, offset,
