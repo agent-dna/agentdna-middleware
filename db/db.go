@@ -82,6 +82,7 @@ type InteractionRecord struct {
 	Signature     string
 	ReviewStatus  string
 	Time          time.Time
+	WarningCodes  []int64 // 51xx codes, see RecomputeWarnings
 }
 
 type ThreatRecord struct {
@@ -96,12 +97,14 @@ type ThreatRecord struct {
 type ThreatCodeRecord struct {
 	Code        int
 	Title       string
+	Severity    string
 	Description string
 }
 
 type TopThreatRecord struct {
-	ThreatCode int
+	ThreatCode int // UnknownThreatCode for codes not in threat_codes
 	Title      string
+	Severity   string
 	Count      int
 }
 
@@ -438,6 +441,7 @@ func New(dsn string) *DB {
 			auth_method     TEXT DEFAULT '',
 			credential_id   TEXT DEFAULT '',
 			identity_id     TEXT,
+			identity_name   TEXT,
 			auth_status     TEXT DEFAULT 'unknown',
 			key_version     TEXT DEFAULT '',
 			destination     TEXT DEFAULT '',
@@ -455,6 +459,7 @@ func New(dsn string) *DB {
 	conn.Exec(`ALTER TABLE new_agents ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW()`)
 	conn.Exec(`ALTER TABLE new_agents ADD COLUMN IF NOT EXISTS revoked BOOLEAN NOT NULL DEFAULT FALSE`)
 	conn.Exec(`ALTER TABLE new_interactions ADD COLUMN IF NOT EXISTS message TEXT DEFAULT ''`)
+	conn.Exec(`ALTER TABLE auth_evidence ADD COLUMN IF NOT EXISTS identity_name TEXT`)
 	conn.Exec(`ALTER TABLE new_admins ADD COLUMN IF NOT EXISTS name TEXT DEFAULT ''`)
 	conn.Exec(`ALTER TABLE new_admins ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW()`)
 	// Admin passwords live only on the admin server; drop the old local copies.
@@ -545,15 +550,75 @@ func New(dsn string) *DB {
 		// username. The input DID is always included, so agent
 		// DIDs passed through user-scoped queries behave exactly as a plain
 		// "= $1" did before.
+		// A placeholder DID ('', 'none', 'default-id': a user with no real
+		// DID yet) expands to nothing. Otherwise such a user would "own"
+		// every agent and intent whose owner DID is that same placeholder,
+		// i.e. every orphaned record.
 		`CREATE OR REPLACE FUNCTION user_did_set(p_did TEXT) RETURNS SETOF TEXT
 		 LANGUAGE sql STABLE AS $$
-			SELECT unnest(dids) FROM user_dids WHERE dids @> ARRAY[p_did]
+			SELECT d FROM (
+				SELECT unnest(dids) AS d FROM user_dids WHERE dids @> ARRAY[p_did]
+				UNION
+				SELECT a2.did FROM new_admins a1
+				JOIN new_admins a2 ON a2.name = a1.name
+				WHERE a1.did = p_did AND COALESCE(a1.name, '') <> ''
+				UNION
+				SELECT p_did
+			) s
+			WHERE COALESCE(p_did, '') NOT IN ('', 'none', 'default-id')
+			  AND COALESCE(d, '') NOT IN ('', 'none', 'default-id')
+		 $$`,
+		// What an org user may see. Admins see the whole org and never go
+		// through these. Every function takes any one of the user's DIDs.
+		//
+		// user_owned_agents: agents the user deployed (deployer_did, or an
+		// approved deploy_agent request they created).
+		`CREATE OR REPLACE FUNCTION user_owned_agents(p_did TEXT) RETURNS SETOF TEXT
+		 LANGUAGE sql STABLE AS $$
+			SELECT a.did FROM new_agents a
+			WHERE a.deployer_did IN (SELECT user_did_set(p_did))
 			UNION
-			SELECT a2.did FROM new_admins a1
-			JOIN new_admins a2 ON a2.name = a1.name
-			WHERE a1.did = p_did AND COALESCE(a1.name, '') <> ''
+			SELECT r.agent_did FROM new_requests r
+			WHERE r.creator_did IN (SELECT user_did_set(p_did))
+			  AND r.request_type = 'deploy_agent' AND r.status = 'approved'
+			  AND COALESCE(r.agent_did, '') <> ''
+		 $$`,
+		// user_participated_intents: intents the user personally took part
+		// in — started it, or sent or received any of its interactions.
+		`CREATE OR REPLACE FUNCTION user_participated_intents(p_did TEXT) RETURNS SETOF TEXT
+		 LANGUAGE sql STABLE AS $$
+			SELECT ni.intent_id FROM new_intents ni
+			WHERE ni.initiator_did IN (SELECT user_did_set(p_did))
 			UNION
-			SELECT p_did
+			SELECT ix.intent_id FROM new_interactions ix
+			WHERE ix.initiator_did IN (SELECT user_did_set(p_did))
+			   OR ix.interacted_to_did IN (SELECT user_did_set(p_did))
+		 $$`,
+		// user_intent_ids: the intents a user may see — ones they took part
+		// in, plus ones any agent they deployed took part in.
+		`CREATE OR REPLACE FUNCTION user_intent_ids(p_did TEXT) RETURNS SETOF TEXT
+		 LANGUAGE sql STABLE AS $$
+			SELECT user_participated_intents(p_did)
+			UNION
+			SELECT ni.intent_id FROM new_intents ni
+			WHERE ni.initiator_did IN (SELECT user_owned_agents(p_did))
+			UNION
+			SELECT ix.intent_id FROM new_interactions ix
+			WHERE ix.initiator_did IN (SELECT user_owned_agents(p_did))
+			   OR ix.interacted_to_did IN (SELECT user_owned_agents(p_did))
+		 $$`,
+		// user_visible_agents: the agents a user may see — ones they
+		// deployed, plus ones they used: any agent in an intent the user
+		// personally took part in. Agents that only met the user's agents
+		// (another user's agent calling theirs) are not "used" and stay
+		// hidden, as do agents with no owner or an unknown owner.
+		`CREATE OR REPLACE FUNCTION user_visible_agents(p_did TEXT) RETURNS SETOF TEXT
+		 LANGUAGE sql STABLE AS $$
+			SELECT user_owned_agents(p_did)
+			UNION
+			SELECT a.did FROM new_agents a
+			JOIN new_interactions ix ON a.did IN (ix.initiator_did, ix.interacted_to_did)
+			WHERE ix.intent_id IN (SELECT user_participated_intents(p_did))
 		 $$`,
 	} {
 		if _, err := conn.Exec(stmt); err != nil {
@@ -599,6 +664,17 @@ func New(dsn string) *DB {
 	// column holding a JSON-encoded []string, marshaled/unmarshaled in Go.
 	conn.Exec(`ALTER TABLE new_tools ADD COLUMN IF NOT EXISTS agents_list TEXT DEFAULT '[]'`)
 	conn.Exec(`ALTER TABLE new_interactions ADD COLUMN IF NOT EXISTS threat_id TEXT NOT NULL DEFAULT ''`)
+	// warning_codes: the 51xx codes that currently apply to this interaction,
+	// computed by RecomputeWarnings from its auth evidence, the destinations'
+	// trust status and the credentials' status. Rebuilt whole on every
+	// recompute, so a code that stops applying disappears.
+	conn.Exec(`ALTER TABLE new_interactions ADD COLUMN IF NOT EXISTS warning_codes INT[] NOT NULL DEFAULT '{}'`)
+	// Warning 5105 (shared key) is disabled for now (handler.ComputeWarnings).
+	// Strip it from interactions computed before, so intents stop counting it.
+	// Remove this when 5105 is turned back on.
+	conn.Exec(`UPDATE new_interactions SET warning_codes = array_remove(warning_codes, 5105) WHERE 5105 = ANY(warning_codes)`)
+	// RecomputeWarnings looks evidence up by credential.
+	conn.Exec(`CREATE INDEX IF NOT EXISTS idx_auth_evidence_credential ON auth_evidence (credential_id)`)
 	conn.Exec(`CREATE TABLE IF NOT EXISTS apps (
 		did        TEXT PRIMARY KEY,
 		name       TEXT NOT NULL DEFAULT '',
@@ -620,38 +696,8 @@ func New(dsn string) *DB {
 		description TEXT NOT NULL DEFAULT ''
 	)`)
 
-	// Seed known threat codes.
-	conn.Exec(`INSERT INTO threat_codes (code, title, description) VALUES
-		(1001, 'Whitelist Error',               'The agent is not on the whitelist'),
-		(2001, 'COCA Verification Failed (Light)',    'Light COCA verification failed — the interaction did not pass the lightweight consistency check'),
-		(2002, 'COCA Verification Failed (Heavy)',    'Heavy COCA verification failed — the interaction did not pass the full consistency check'),
-		(2003, 'COCA Verification Failed (Boundary)','Boundary COCA verification failed — the interaction violated a policy boundary constraint'),
-		(3001, 'Guard: Intended Action Empty',  'Pre-model guard failed — the intended action field is empty'),
-		(3002, 'Guard: Policy Lookup Failed',   'Pre-model guard failed — could not look up the policy for this agent'),
-		(3003, 'Guard: No Policy Available',    'Pre-model guard failed — no policy is available for this agent'),
-		(3004, 'Guard: Policy Index Failed',    'Pre-model guard failed — policy index could not be built or loaded'),
-		(3005, 'Guard: Policy No Content',      'Pre-model guard failed — the policy document has no usable content'),
-		(3101, 'Check 1: Drift Deny',           'Drift check denied — the request deviates from the established baseline'),
-		(3201, 'Tier 1: Gap Allow',             'Tier 1 cosine-gap check passed — action allowed'),
-		(3202, 'Tier 1: Gap Deny',              'Tier 1 cosine-gap check failed — semantic distance exceeds threshold'),
-		(3301, 'Tier 2: No Allowed Chunks',     'Tier 2 NLI check failed — no policy chunks were marked as allowed'),
-		(3302, 'Tier 2: Entailment Allow',      'Tier 2 NLI entailment check passed — action allowed'),
-		(3303, 'Tier 2: Contradiction Deny',    'Tier 2 NLI contradiction check failed — action contradicts policy'),
-		(3401, 'Tier 3: No Backend',            'Tier 3 LLM backend is not configured — decision deferred'),
-		(3402, 'Tier 3: LLM Error',             'Tier 3 LLM backend returned an error — decision deferred'),
-		(3403, 'Tier 3: LLM Keyword Deny',      'Tier 3 LLM detected a deny keyword in the response'),
-		(3404, 'Tier 3: LLM Keyword Allow',     'Tier 3 LLM detected an allow keyword in the response'),
-		(3405, 'Tier 3: LLM Inconclusive',      'Tier 3 LLM response was inconclusive — decision deferred'),
-		(3406, 'Tier 3: LLM Allow',             'Tier 3 LLM explicitly allowed the action'),
-		(3407, 'Tier 3: LLM Deny',              'Tier 3 LLM explicitly denied the action'),
-		(3408, 'Tier 3: LLM Advise',            'Tier 3 LLM returned an advisory — human review recommended'),
-		(3409, 'Tier 3: LLM Malformed',         'Tier 3 LLM response was malformed and could not be parsed'),
-		(4001, 'MCP Tool Exec Error',           'The MCP tool call failed to execute'),
-		(9101, 'CBAC Client: No Service Configured', 'No cbac_url was passed and CBAC_URL is not set in the environment'),
-		(9102, 'CBAC Client: Unrecognized Response', 'The cbac-service returned a 200 response whose body carried no decision at all'),
-		(9103, 'CBAC Client: Transport Failed', 'The POST to the cbac-service raised a transport error — connection refused, timed out, or bad TLS'),
-		(9104, 'CBAC Client: Verdict Without Code', 'A decision came back from the cbac-service, but with no code to key off of')
-		ON CONFLICT (code) DO NOTHING`)
+	// Rows come from handler/error_code.json via SyncThreatCodes at startup.
+	conn.Exec(`ALTER TABLE threat_codes ADD COLUMN IF NOT EXISTS severity TEXT NOT NULL DEFAULT ''`)
 
 	// Observability page: hop lookups filter/join on these columns on every
 	// request (org+time window, per-intent, per-DID-pair, per-initiator).
@@ -662,20 +708,125 @@ func New(dsn string) *DB {
 	// Auth evidence is matched to its interaction by signature (request_id).
 	conn.Exec(`CREATE INDEX IF NOT EXISTS idx_interactions_signature ON new_interactions (signature)`)
 
-	// resources: every destination a server called while serving a request
-	// (auth_evidence rows with source server_out), keyed by the destination
-	// exactly as recorded.
-	//   credentials  {"<credentialID>": {"authMethod": "...", "intents": ["<intentID>", ...]}}
-	//   intents      ["<intentID>", ...] - every intent it was accessed in,
-	//                including with no credential
-	// Filled from both sides, since evidence and the signed chain arrive in
-	// either order: see RecordResourceAccess.
-	conn.Exec(`CREATE TABLE IF NOT EXISTS resources (
-		id          TEXT PRIMARY KEY,
-		name        TEXT NOT NULL DEFAULT '',
-		credentials JSONB NOT NULL DEFAULT '{}'::jsonb,
-		intents     JSONB NOT NULL DEFAULT '[]'::jsonb
-	)`)
+	// Resources: every destination a server called while serving a request
+	// (auth_evidence rows with source server_out).
+	//
+	//   resource_bases     the known services (loaded by an ops script, ~100
+	//                      rows) plus any host an admin set a trust status on.
+	//                      Trust status lives here.
+	//   resource_accesses  one row per (url, intent, credential) actually seen.
+	//   resource_access_groups (view)
+	//                      each access matched, at read time, to the base with
+	//                      the same host and the longest path_prefix that its
+	//                      path starts with on a "/" boundary. No match: the
+	//                      access groups under its host, Unreviewed.
+	//
+	// Grouping is never stored, so adding or changing a base regroups all
+	// past accesses at once. URLs and bases are both normalized by
+	// resource_url_parts, so the two sides cannot disagree.
+	//
+	// The old JSONB "resources" table is no longer written or read; its trust
+	// statuses are carried into resource_bases by BackfillResources.
+	for _, stmt := range []string{
+		// resource_url_parts("POST https://www.Atlasisin.com:443/jira/t1/?q=1#x")
+		//   -> host "atlasisin.com", path "/jira/t1"
+		// Drops a leading HTTP method (destinations arrive as "POST https://..."),
+		// scheme, userinfo, "www.", default ports, query, fragment and trailing
+		// "/"; lowercases the host. A bare host has path ''.
+		`CREATE OR REPLACE FUNCTION resource_url_parts(raw TEXT, OUT host TEXT, OUT path TEXT)
+		 LANGUAGE sql IMMUTABLE AS $$
+			SELECT regexp_replace(regexp_replace(lower(regexp_replace(split_part(v, '/', 1), '^.*@', '')),
+			                                     '^www\.', ''), ':(80|443)$', ''),
+			       CASE WHEN strpos(v, '/') > 0 THEN regexp_replace(substr(v, strpos(v, '/')), '/+$', '') ELSE '' END
+			FROM (SELECT regexp_replace(regexp_replace(regexp_replace(btrim(COALESCE(raw, '')),
+			             '^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|CONNECT|TRACE)\s+', '', 'i'),
+			             '^[A-Za-z][A-Za-z0-9+.-]*://', ''), '[?#].*$', '') AS v) s
+		 $$`,
+		`CREATE TABLE IF NOT EXISTS resource_bases (
+			id           SERIAL PRIMARY KEY,
+			base_url     TEXT NOT NULL,
+			host         TEXT NOT NULL DEFAULT '',
+			path_prefix  TEXT NOT NULL DEFAULT '',
+			name         TEXT NOT NULL DEFAULT '',
+			trust_status TEXT NOT NULL DEFAULT 'Unreviewed'
+			             CHECK (trust_status IN ('Unreviewed', 'Flagged', 'Trusted')),
+			created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			UNIQUE (host, path_prefix)
+		)`,
+		// Fills host/path_prefix from base_url, so the ops script only
+		// inserts (base_url, name) in whatever form it has the URL.
+		`CREATE OR REPLACE FUNCTION resource_bases_normalize() RETURNS trigger
+		 LANGUAGE plpgsql AS $$
+		 BEGIN
+			SELECT p.host, p.path INTO NEW.host, NEW.path_prefix FROM resource_url_parts(NEW.base_url) p;
+			IF NEW.host = '' THEN
+				RAISE EXCEPTION 'resource_bases: base_url % has no host', NEW.base_url
+					USING ERRCODE = 'check_violation';
+			END IF;
+			IF COALESCE(NEW.name, '') = '' THEN
+				NEW.name := NEW.host || NEW.path_prefix;
+			END IF;
+			RETURN NEW;
+		 END $$`,
+		`DROP TRIGGER IF EXISTS resource_bases_normalize ON resource_bases`,
+		`CREATE TRIGGER resource_bases_normalize BEFORE INSERT OR UPDATE OF base_url ON resource_bases
+		 FOR EACH ROW EXECUTE FUNCTION resource_bases_normalize()`,
+		`CREATE TABLE IF NOT EXISTS resource_accesses (
+			url           TEXT NOT NULL,
+			host          TEXT NOT NULL,
+			path          TEXT NOT NULL DEFAULT '',
+			intent_id     TEXT NOT NULL,
+			credential_id TEXT NOT NULL DEFAULT '',
+			auth_method   TEXT NOT NULL DEFAULT '',
+			first_seen    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			PRIMARY KEY (url, intent_id, credential_id)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_resource_accesses_intent ON resource_accesses (intent_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_resource_accesses_host ON resource_accesses (host)`,
+		`CREATE OR REPLACE VIEW resource_access_groups AS
+		 SELECT ra.url, ra.host, ra.path, ra.intent_id, ra.credential_id, ra.auth_method, ra.first_seen,
+		        COALESCE(b.host || b.path_prefix, ra.host)    AS resource_id,
+		        COALESCE(b.name, ra.host)                     AS resource_name,
+		        COALESCE(b.trust_status, 'Unreviewed')        AS trust_status
+		 FROM resource_accesses ra
+		 LEFT JOIN LATERAL (
+			SELECT rb.host, rb.path_prefix, rb.name, rb.trust_status
+			FROM resource_bases rb
+			WHERE rb.host = ra.host
+			  AND (rb.path_prefix = ''
+			       OR ra.path = rb.path_prefix
+			       OR left(ra.path, length(rb.path_prefix) + 1) = rb.path_prefix || '/')
+			ORDER BY length(rb.path_prefix) DESC
+			LIMIT 1
+		 ) b ON TRUE`,
+		// resource_for_url("POST https://atlasisin.com/jira/t1/x")
+		//   -> the resource that URL groups under, with its trust status.
+		// The same match as resource_access_groups, for a raw destination
+		// (auth_evidence) instead of a stored access. An empty destination
+		// gives resource_id ''.
+		`CREATE OR REPLACE FUNCTION resource_for_url(raw TEXT,
+			OUT resource_id TEXT, OUT resource_name TEXT, OUT trust_status TEXT)
+		 LANGUAGE sql STABLE AS $$
+			SELECT COALESCE(b.host || b.path_prefix, p.host),
+			       COALESCE(b.name, p.host),
+			       COALESCE(b.trust_status, 'Unreviewed')
+			FROM resource_url_parts(raw) p
+			LEFT JOIN LATERAL (
+				SELECT rb.host, rb.path_prefix, rb.name, rb.trust_status
+				FROM resource_bases rb
+				WHERE rb.host = p.host
+				  AND (rb.path_prefix = ''
+				       OR p.path = rb.path_prefix
+				       OR left(p.path, length(rb.path_prefix) + 1) = rb.path_prefix || '/')
+				ORDER BY length(rb.path_prefix) DESC
+				LIMIT 1
+			) b ON TRUE
+		 $$`,
+	} {
+		if _, err := conn.Exec(stmt); err != nil {
+			log.Printf("[migrate] resources: %v", err)
+		}
+	}
 
 	// credentials: the status an admin gave a credential. Only credentials
 	// someone has set a status on have a row; no row means active.

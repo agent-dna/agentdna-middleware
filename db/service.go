@@ -377,7 +377,7 @@ func (d *DB) CountAgentsByUser(userDID, orgID string) (int, error) {
 	var total int
 	err := d.conn.QueryRow(`
 		SELECT COUNT(*) FROM new_agents a
-		WHERE a.deployer_did IN (SELECT user_did_set($1))`,
+		WHERE a.did IN (SELECT user_visible_agents($1))`,
 		userDID,
 	).Scan(&total)
 	return total, err
@@ -401,7 +401,7 @@ func (d *DB) GetAgentsByUser(userDID, orgID string, limit, offset int) ([]*Agent
 			END                                                                  AS score
 		FROM new_agents a
 		LEFT JOIN new_interactions i ON i.initiator_did = a.did
-		WHERE a.deployer_did IN (SELECT user_did_set($1))
+		WHERE a.did IN (SELECT user_visible_agents($1))
 		GROUP BY a.did, a.name, a.created_at, a.deployer_did, a.policy
 		ORDER BY a.did
 		LIMIT $2 OFFSET $3`,
@@ -424,37 +424,29 @@ func (d *DB) GetAgentsByUser(userDID, orgID string, limit, offset int) ([]*Agent
 	return result, nil
 }
 
-// userScopeIntentsCTE returns a CTE block that defines user_agents and user_intents
-// for the given userDID ($1) and orgID ($2). Used across all user-scoped queries.
-// An empty orgID applies no org filter (admin profiles).
+// userScopeIntentsCTE returns a CTE block for the given userDID ($1) and
+// orgID ($2), used across all user-scoped queries. An empty orgID applies no
+// org filter (admin profiles). The rules live in the SQL functions of the
+// same names (see db.go):
+//
+//   - user_agents:         agents the user deployed
+//   - user_visible_agents: agents the user deployed or used
+//   - user_intents:        intents the user, or an agent they deployed, took part in
 const userScopeIntentsCTE = `
 WITH user_agents AS (
-    SELECT a.did
-    FROM new_agents a
+    SELECT a.did FROM new_agents a
     WHERE ($2 = '' OR a.organization_id = $2)
-      AND (
-          a.deployer_did IN (SELECT user_did_set($1))
-          OR a.did IN (
-              SELECT agent_did FROM new_requests
-              WHERE creator_did IN (SELECT user_did_set($1)) AND request_type = 'deploy_agent' AND status = 'approved'
-          )
-          OR a.did IN (
-              SELECT json_array_elements_text(COALESCE(u.agent_access_list,'[]')::json)
-              FROM new_org_users u WHERE u.email = (SELECT email FROM user_dids WHERE dids @> ARRAY[$1::text])
-          )
-      )
+      AND a.did IN (SELECT user_owned_agents($1))
+),
+user_visible_agents AS (
+    SELECT a.did FROM new_agents a
+    WHERE ($2 = '' OR a.organization_id = $2)
+      AND a.did IN (SELECT user_visible_agents($1))
 ),
 user_intents AS (
-    SELECT DISTINCT ni.intent_id, ni.started_at
-    FROM new_intents ni
-    LEFT JOIN new_interactions ix ON ix.intent_id = ni.intent_id
+    SELECT ni.intent_id, ni.started_at FROM new_intents ni
     WHERE ($2 = '' OR ni.organization_id = $2)
-      AND (
-          ni.initiator_did IN (SELECT user_did_set($1))
-          OR ix.initiator_did IN (SELECT user_did_set($1))
-          OR ix.initiator_did    IN (SELECT did FROM user_agents)
-          OR ix.interacted_to_did IN (SELECT did FROM user_agents)
-      )
+      AND ni.intent_id IN (SELECT user_intent_ids($1))
 )
 `
 
@@ -464,7 +456,7 @@ func (d *DB) GetUserMetrics(userDID, orgID string) (*OrgMetrics, error) {
 
 	err := d.conn.QueryRow(userScopeIntentsCTE+`
 		SELECT
-			(SELECT COUNT(*) FROM new_agents WHERE deployer_did IN (SELECT user_did_set($1))),
+			(SELECT COUNT(*) FROM user_visible_agents),
 			(SELECT COUNT(*) FROM user_intents),
 			(SELECT COUNT(*) FROM new_interactions WHERE organization_id = $2 AND intent_id IN (SELECT intent_id FROM user_intents)),
 			(SELECT COUNT(*) FROM new_interactions WHERE organization_id = $2 AND threat = 1 AND intent_id IN (SELECT intent_id FROM user_intents)),
@@ -473,7 +465,7 @@ func (d *DB) GetUserMetrics(userDID, orgID string) (*OrgMetrics, error) {
 			         ON (i.interacted_to_did = t.did OR i.initiator_did = t.did)
 			        AND i.organization_id = $2
 			 WHERE i.intent_id IN (SELECT intent_id FROM user_intents)),
-			(SELECT COUNT(*) FROM new_agents WHERE deployer_did IN (SELECT user_did_set($1)) AND created_at >= $3),
+			(SELECT COUNT(*) FROM new_agents WHERE did IN (SELECT did FROM user_visible_agents) AND created_at >= $3),
 			(SELECT COUNT(*) FROM user_intents WHERE started_at >= $3),
 			(SELECT COUNT(*) FROM new_interactions WHERE organization_id = $2 AND intent_id IN (SELECT intent_id FROM user_intents) AND time >= $3),
 			(SELECT COUNT(*) FROM new_interactions WHERE organization_id = $2 AND threat = 1 AND intent_id IN (SELECT intent_id FROM user_intents) AND time >= $3),
@@ -499,7 +491,7 @@ func (d *DB) GetTopAgentsByUser(userDID, orgID string, limit, offset int) ([]*Ag
 			SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END)   AS total_threats
 		FROM new_agents a
 		LEFT JOIN new_interactions i ON i.initiator_did = a.did
-		WHERE a.did IN (SELECT did FROM user_agents)
+		WHERE a.did IN (SELECT did FROM user_visible_agents)
 		GROUP BY a.did, a.nft_id, a.name
 		ORDER BY total_interactions DESC
 		LIMIT $3 OFFSET $4`,
@@ -609,7 +601,7 @@ func (d *DB) GetInteractionsByUser(userDID, orgID string, limit, offset int) ([]
 		       initiator_did, COALESCE(initiator_name, ''),
 		       interacted_to_did, COALESCE(interacted_to_name, ''),
 		       COALESCE(type, ''), COALESCE(direction, ''), threat, intent_id, time, COALESCE(message, ''),
-		       COALESCE(signature, ''), COALESCE(threat_id, '')
+		       COALESCE(signature, ''), COALESCE(threat_id, ''), warning_codes
 		FROM new_interactions
 		WHERE ($2 = '' OR organization_id = $2) AND intent_id IN (SELECT intent_id FROM user_intents)
 		ORDER BY time DESC
@@ -639,7 +631,7 @@ func (d *DB) GetThreatsByUser(userDID, orgID string, limit, offset int) ([]*Inte
 		       ni.initiator_did, COALESCE(ni.initiator_name, ''),
 		       ni.interacted_to_did, COALESCE(ni.interacted_to_name, ''),
 		       COALESCE(ni.type, ''), COALESCE(ni.direction, ''), ni.threat, ni.intent_id, ni.time, COALESCE(t.message, ''),
-		       COALESCE(ni.signature, ''), COALESCE(ni.threat_id, ''),
+		       COALESCE(ni.signature, ''), COALESCE(ni.threat_id, ''), ni.warning_codes,
 		       COALESCE(t.threat_code, 0), COALESCE(NULLIF(tc.title, ''), 'Unknown Threat'), COALESCE(nint.review_status, 'Unreviewed')
 		FROM new_interactions ni
 		LEFT JOIN threats t ON t.id = ni.threat_id
@@ -704,7 +696,7 @@ func (d *DB) GetInteractionsByOrg(orgID string, limit, offset int) ([]*Interacti
 		       initiator_did, COALESCE(initiator_name, ''),
 		       interacted_to_did, COALESCE(interacted_to_name, ''),
 		       COALESCE(type, ''), COALESCE(direction, ''), threat, intent_id, time, COALESCE(message, ''),
-		       COALESCE(signature, ''), COALESCE(threat_id, '')
+		       COALESCE(signature, ''), COALESCE(threat_id, ''), warning_codes
 		FROM new_interactions
 		WHERE organization_id = $1
 		ORDER BY time DESC
@@ -739,7 +731,7 @@ func (d *DB) GetInteractionsByOrgAndIntent(orgID, intentID string, limit, offset
 		       initiator_did, COALESCE(initiator_name, ''),
 		       interacted_to_did, COALESCE(interacted_to_name, ''),
 		       COALESCE(type, ''), COALESCE(direction, ''), threat, intent_id, time, COALESCE(message, ''),
-		       COALESCE(signature, ''), COALESCE(threat_id, '')
+		       COALESCE(signature, ''), COALESCE(threat_id, ''), warning_codes
 		FROM new_interactions
 		WHERE organization_id = $1 AND intent_id = $2
 		ORDER BY time ASC
@@ -767,7 +759,7 @@ func (d *DB) GetThreatsByOrg(orgID string, limit, offset int) ([]*InteractionRec
 		       ni.initiator_did, COALESCE(ni.initiator_name, ''),
 		       ni.interacted_to_did, COALESCE(ni.interacted_to_name, ''),
 		       COALESCE(ni.type, ''), COALESCE(ni.direction, ''), ni.threat, ni.intent_id, ni.time, COALESCE(t.message, ''),
-		       COALESCE(ni.signature, ''), COALESCE(ni.threat_id, ''),
+		       COALESCE(ni.signature, ''), COALESCE(ni.threat_id, ''), ni.warning_codes,
 		       COALESCE(t.threat_code, 0), COALESCE(NULLIF(tc.title, ''), 'Unknown Threat'), COALESCE(nint.review_status, 'Unreviewed')
 		FROM new_interactions ni
 		LEFT JOIN threats t ON t.id = ni.threat_id
@@ -1234,6 +1226,9 @@ func (d *DB) GetUserDIDsByDID(did string) ([]string, error) {
 // SameUserDID reports whether DIDs a and b belong to the same user (or are
 // identical). Used by ownership checks that used to compare DIDs with ==.
 func (d *DB) SameUserDID(a, b string) bool {
+	if IsPlaceholderDID(a) || IsPlaceholderDID(b) {
+		return false
+	}
 	if a == b {
 		return true
 	}
@@ -1241,6 +1236,51 @@ func (d *DB) SameUserDID(a, b string) bool {
 	d.conn.QueryRow(`
 		SELECT EXISTS(SELECT 1 FROM user_dids WHERE dids @> ARRAY[$1::text, $2::text])`, a, b).Scan(&same)
 	return same
+}
+
+// IsPlaceholderDID reports whether did is one of the stand-ins stored for a
+// user who has no real DID yet. Such a DID identifies nobody: it must never
+// match an owner, or the user would see every orphaned agent and intent.
+func IsPlaceholderDID(did string) bool {
+	switch did {
+	case "", "none", "default-id":
+		return true
+	}
+	return false
+}
+
+// Scope limits a query to what the caller may see. AllOrg is the admin view
+// (the whole org); otherwise only what UserDID's user may see — agents they
+// deployed or used, intents they or their agents took part in. A user with
+// no real DID sees nothing.
+type Scope struct {
+	AllOrg  bool
+	UserDID string
+}
+
+// UserCanAccessAgent reports whether the user holding userDID may see
+// agentDID: they deployed it or used it (see user_visible_agents in db.go).
+// An agent with no owner, or whose owner is unknown, is visible only to
+// admins, and a placeholder userDID sees nothing.
+func (d *DB) UserCanAccessAgent(userDID, agentDID string) (bool, error) {
+	var ok bool
+	err := d.conn.QueryRow(
+		`SELECT EXISTS (SELECT 1 FROM user_visible_agents($1) v WHERE v = $2)`,
+		userDID, agentDID,
+	).Scan(&ok)
+	return ok, err
+}
+
+// UserCanAccessIntent reports whether the user holding userDID may see
+// intentID: they, or an agent they deployed, took part in it (see
+// user_intent_ids in db.go).
+func (d *DB) UserCanAccessIntent(userDID, intentID string) (bool, error) {
+	var ok bool
+	err := d.conn.QueryRow(
+		`SELECT EXISTS (SELECT 1 FROM user_intent_ids($1) v WHERE v = $2)`,
+		userDID, intentID,
+	).Scan(&ok)
+	return ok, err
 }
 
 func (d *DB) GetUserPolicy(did string) (string, error) {
@@ -2067,7 +2107,7 @@ func scanInteractionNewRows(rows *sql.Rows) ([]*InteractionRecord, error) {
 			&r.From, &r.FromName,
 			&r.To, &r.ToName,
 			&r.Type, &r.Direction, &threatInt, &r.IntentID, &r.Time, &r.Message,
-			&r.Signature, &r.ThreatID,
+			&r.Signature, &r.ThreatID, pq.Array(&r.WarningCodes),
 		); err != nil {
 			return nil, err
 		}
@@ -2089,7 +2129,7 @@ func scanInteractionNewRowsWithTitle(rows *sql.Rows) ([]*InteractionRecord, erro
 			&r.From, &r.FromName,
 			&r.To, &r.ToName,
 			&r.Type, &r.Direction, &threatInt, &r.IntentID, &r.Time, &r.Message,
-			&r.Signature, &r.ThreatID,
+			&r.Signature, &r.ThreatID, pq.Array(&r.WarningCodes),
 			&r.ThreatCode, &r.ThreatTitle, &r.ReviewStatus,
 		); err != nil {
 			return nil, err
@@ -2106,7 +2146,7 @@ func (d *DB) GetInteractionsByAgent(agentDID string, limit, offset int) ([]*Inte
 		       initiator_did, COALESCE(initiator_name, ''),
 		       interacted_to_did, COALESCE(interacted_to_name, ''),
 		       COALESCE(type, ''), COALESCE(direction, ''), threat, intent_id, time, COALESCE(message, ''),
-		       COALESCE(signature, ''), COALESCE(threat_id, '')
+		       COALESCE(signature, ''), COALESCE(threat_id, ''), warning_codes
 		FROM new_interactions
 		WHERE initiator_did = $1
 		ORDER BY time DESC
@@ -2205,19 +2245,35 @@ func (d *DB) CountAgentIntents(agentDID, orgID string) (int, error) {
 	return total, err
 }
 
+// GetAgentIntents lists the intents the agent took part in (as initiator of at
+// least one interaction). The per-intent counts cover the whole intent, the
+// same as the org and user intent lists, so the numbers match across pages.
 func (d *DB) GetAgentIntents(agentDID, orgID string, limit, offset int) ([]*IntentRecord, error) {
 	rows, err := d.conn.Query(`
-		SELECT ni.intent_id, ni.initiator_did, COALESCE(NULLIF(u.name, ''), NULLIF(ag_init.name, ''), NULLIF(ni.initiator_name, ''), ''), ni.started_at,
-		       ni.ended_at, ni.status, ni.threat_detected,
+		SELECT ni.intent_id, ni.initiator_did,
+		       COALESCE(NULLIF(u.name, ''), NULLIF(ag_init.name, ''), NULLIF(ni.initiator_name, ''), ''),
+		       COALESCE(ni.organization_id, ''),
+		       ni.started_at, ni.ended_at, ni.status, COALESCE(ni.review_status, 'Unreviewed'), ni.threat_detected,
 		       COALESCE(ni.flow_type, ''), COALESCE(ni.executor, 'user'), COALESCE(ni.chain_depth, 0),
+		       COUNT(i.interaction_id)                                                  AS interactions_count,
+		       COUNT(DISTINCT CASE WHEN a.did IS NOT NULL THEN i.interacted_to_did END) AS agents_count,
+		       COUNT(DISTINCT CASE WHEN t.did IS NOT NULL THEN i.interacted_to_did END) AS tools_count,
+		       COALESCE(JSONB_AGG(DISTINCT JSONB_BUILD_OBJECT('did', t.did, 'name', COALESCE(t.name, ''))) FILTER (WHERE t.did IS NOT NULL), '[]') AS apps,
+		       SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END)                           AS threat_count,
+		       MIN(i.time)                                                               AS first_interaction_at,
+		       MAX(i.time)                                                               AS last_interaction_at,
 		       COALESCE((SELECT message FROM new_interactions
 		        WHERE intent_id = ni.intent_id ORDER BY time ASC LIMIT 1), '') AS title
 		FROM new_intents ni
-		JOIN new_interactions i ON i.intent_id = ni.intent_id
 		LEFT JOIN user_dids ud ON ud.dids @> ARRAY[ni.initiator_did]
 		LEFT JOIN new_org_users u ON u.email = ud.email
 		LEFT JOIN new_agents ag_init ON ag_init.did = ni.initiator_did
-		WHERE i.initiator_did = $1 AND ni.organization_id = $2
+		LEFT JOIN new_interactions i ON i.intent_id = ni.intent_id
+		LEFT JOIN new_agents a ON a.did = i.interacted_to_did
+		LEFT JOIN new_tools t ON t.did = i.interacted_to_did
+		WHERE ni.organization_id = $2
+		  AND EXISTS (SELECT 1 FROM new_interactions ai
+		              WHERE ai.intent_id = ni.intent_id AND ai.initiator_did = $1)
 		GROUP BY ni.intent_id, u.name, ag_init.name
 		ORDER BY ni.started_at DESC
 		LIMIT $3 OFFSET $4`,
@@ -2227,19 +2283,17 @@ func (d *DB) GetAgentIntents(agentDID, orgID string, limit, offset int) ([]*Inte
 		return nil, err
 	}
 	defer rows.Close()
-	return scanIntentRows(rows)
-}
-
-func scanIntentRows(rows *sql.Rows) ([]*IntentRecord, error) {
 	var result []*IntentRecord
 	for rows.Next() {
 		r := &IntentRecord{}
-		var endedAt sql.NullTime
+		var endedAt, firstAt, lastAt sql.NullTime
 		var threatInt int
 		if err := rows.Scan(
-			&r.IntentID, &r.InitiatorDID, &r.InitiatorName, &r.StartedAt, &endedAt,
-			&r.Status, &threatInt,
-			&r.FlowType, &r.Executor, &r.ChainDepth, &r.Title,
+			&r.IntentID, &r.InitiatorDID, &r.InitiatorName, &r.OrgID,
+			&r.StartedAt, &endedAt, &r.Status, &r.ReviewStatus, &threatInt,
+			&r.FlowType, &r.Executor, &r.ChainDepth,
+			&r.InteractionsCount, &r.AgentsCount, &r.ToolsCount, &r.Apps, &r.ThreatCount,
+			&firstAt, &lastAt, &r.Title,
 		); err != nil {
 			return nil, err
 		}
@@ -2247,9 +2301,18 @@ func scanIntentRows(rows *sql.Rows) ([]*IntentRecord, error) {
 		if endedAt.Valid {
 			r.EndedAt = &endedAt.Time
 		}
+		if firstAt.Valid {
+			r.FirstInteractionAt = &firstAt.Time
+		}
+		if lastAt.Valid {
+			r.LastInteractionAt = &lastAt.Time
+			if firstAt.Valid {
+				r.RuntimeSeconds = lastAt.Time.Sub(firstAt.Time).Seconds()
+			}
+		}
 		result = append(result, r)
 	}
-	return result, nil
+	return result, rows.Err()
 }
 
 // GetAgentInteractedApps returns the distinct tools (from the new_tools table) that the
@@ -2422,7 +2485,7 @@ func (d *DB) GetInteractionsByIntent(intentID string) ([]*InteractionRecord, err
 		       initiator_did, COALESCE(initiator_name, ''),
 		       interacted_to_did, COALESCE(interacted_to_name, ''),
 		       COALESCE(type, ''), COALESCE(direction, ''), threat, intent_id, time, COALESCE(message, ''),
-		       COALESCE(signature, ''), COALESCE(threat_id, '')
+		       COALESCE(signature, ''), COALESCE(threat_id, ''), warning_codes
 		FROM new_interactions WHERE intent_id = $1 ORDER BY time ASC`,
 		intentID,
 	)
@@ -2529,7 +2592,6 @@ func (d *DB) GetIntentsByTool(toolDID, orgID string, limit, offset int) ([]*Inte
 		       COALESCE((SELECT message FROM new_interactions
 		        WHERE intent_id = ni.intent_id ORDER BY time ASC LIMIT 1), '') AS title
 		FROM new_intents ni
-		JOIN new_interactions tool_ix ON tool_ix.intent_id = ni.intent_id AND tool_ix.interacted_to_did = $1
 		LEFT JOIN user_dids ud ON ud.dids @> ARRAY[ni.initiator_did]
 		LEFT JOIN new_org_users u ON u.email = ud.email
 		LEFT JOIN new_agents ag_init ON ag_init.did = ni.initiator_did
@@ -2537,6 +2599,10 @@ func (d *DB) GetIntentsByTool(toolDID, orgID string, limit, offset int) ([]*Inte
 		LEFT JOIN new_agents a ON a.did = ix.interacted_to_did
 		LEFT JOIN new_tools t ON t.did = ix.interacted_to_did
 		WHERE ni.organization_id = $2
+		  -- EXISTS, not a JOIN: joining the tool's hops multiplied every
+		  -- aggregate by how many times the intent called this tool.
+		  AND EXISTS (SELECT 1 FROM new_interactions tool_ix
+		              WHERE tool_ix.intent_id = ni.intent_id AND tool_ix.interacted_to_did = $1)
 		GROUP BY ni.intent_id, u.name, ag_init.name
 		ORDER BY ni.started_at DESC
 		LIMIT $3 OFFSET $4`,
@@ -2579,30 +2645,12 @@ func (d *DB) GetIntentsByTool(toolDID, orgID string, limit, offset int) ([]*Inte
 }
 
 // StoreNewTool inserts a tool; a tool whose DID is already stored is left as is.
-//
-// beforeCommit, when non-nil, runs only when the row is newly inserted, after
-// the insert but before it is committed; an error from it rolls the insert
-// back, so an external registration and the local row stay in step.
-func (d *DB) StoreNewTool(did, name, orgID string, beforeCommit func() error) error {
-	tx, err := d.conn.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	res, err := tx.Exec(
+func (d *DB) StoreNewTool(did, name, orgID string) error {
+	_, err := d.conn.Exec(
 		`INSERT INTO new_tools (did, name, organization_id) VALUES ($1, $2, $3) ON CONFLICT (did) DO NOTHING`,
 		did, name, orgID,
 	)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 1 && beforeCommit != nil {
-		if err := beforeCommit(); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
+	return err
 }
 
 // AddAgentToToolList records that agentDID has contacted tool toolDID, adding
@@ -2729,7 +2777,7 @@ func (d *DB) GetInteractionsByTool(toolDID, orgID string, limit, offset int) ([]
 		       initiator_did, COALESCE(initiator_name, ''),
 		       interacted_to_did, COALESCE(interacted_to_name, ''),
 		       COALESCE(type, ''), COALESCE(direction, ''), threat, intent_id, time, COALESCE(message, ''),
-		       COALESCE(signature, ''), COALESCE(threat_id, '')
+		       COALESCE(signature, ''), COALESCE(threat_id, ''), warning_codes
 		FROM new_interactions
 		WHERE interacted_to_did = $1 AND organization_id = $2
 		ORDER BY time DESC
@@ -2981,7 +3029,7 @@ func (d *DB) GetAgentsAppsMetricsByUser(userDID, orgID string) (*AgentsAppsMetri
 		return nil, err
 	}
 	if err := d.conn.QueryRow(
-		`SELECT COUNT(*) FROM new_agents WHERE deployer_did IN (SELECT user_did_set($1))`, userDID,
+		`SELECT COUNT(*) FROM new_agents WHERE did IN (SELECT user_visible_agents($1))`, userDID,
 	).Scan(&out.TotalAgents); err != nil {
 		return nil, err
 	}
@@ -3015,7 +3063,7 @@ func (d *DB) GetAgentsAppsMetricsByUser(userDID, orgID string) (*AgentsAppsMetri
 			FROM new_agents a
 			LEFT JOIN new_interactions i
 			       ON i.initiator_did = a.did AND i.organization_id = $2
-			WHERE a.deployer_did IN (SELECT user_did_set($1))
+			WHERE a.did IN (SELECT user_visible_agents($1))
 			GROUP BY a.did
 		) agent_stats`,
 		userDID, orgID,
@@ -3067,7 +3115,7 @@ func (d *DB) getToolsByUser(userDID, orgID string, limit, offset int) ([]*ToolRe
 	return scanToolRows(rows)
 }
 
-func (d *DB) Search(q, orgID string) (*SearchResults, error) {
+func (d *DB) Search(q, orgID string, scope Scope) (*SearchResults, error) {
 	out := &SearchResults{
 		Agents:  []SearchAgentResult{},
 		Apps:    []SearchAppResult{},
@@ -3075,15 +3123,16 @@ func (d *DB) Search(q, orgID string) (*SearchResults, error) {
 	}
 	pattern := "%" + q + "%"
 
-	// Agents — match name or DID, scoped to org.
+	// Agents — match name or DID, scoped to org and to what the caller may see.
 	agentRows, err := d.conn.Query(`
 		SELECT did, COALESCE(name,''), organization_id
 		FROM new_agents
 		WHERE organization_id = $1
 		  AND (name ILIKE $2 OR did ILIKE $2)
+		  AND ($3::bool OR did IN (SELECT user_visible_agents($4)))
 		ORDER BY name ASC
 		LIMIT 20`,
-		orgID, pattern,
+		orgID, pattern, scope.AllOrg, scope.UserDID,
 	)
 	if err != nil {
 		return nil, err
@@ -3125,8 +3174,9 @@ func (d *DB) Search(q, orgID string) (*SearchResults, error) {
 		FROM new_intents
 		WHERE organization_id = $1
 		  AND intent_id = $2
+		  AND ($3::bool OR intent_id IN (SELECT user_intent_ids($4)))
 		LIMIT 5`,
-		orgID, q,
+		orgID, q, scope.AllOrg, scope.UserDID,
 	)
 	if err != nil {
 		return nil, err
@@ -3415,12 +3465,14 @@ func (d *DB) getApplicationsAccessedByActor(intentScopeCTE, actorDID, orgID stri
 	return result, rows.Err()
 }
 
-func (d *DB) GetThreats(orgID string, limit, offset int) ([]*ThreatRecord, int, error) {
+func (d *DB) GetThreats(orgID string, scope Scope, limit, offset int) ([]*ThreatRecord, int, error) {
 	var total int
 	err := d.conn.QueryRow(`
 		SELECT COUNT(*) FROM threats t
 		JOIN new_intents ni ON t.intent_id = ni.intent_id
-		WHERE ni.organization_id = $1`, orgID).Scan(&total)
+		WHERE ni.organization_id = $1
+		  AND ($2::bool OR ni.intent_id IN (SELECT user_intent_ids($3)))`,
+		orgID, scope.AllOrg, scope.UserDID).Scan(&total)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -3429,9 +3481,10 @@ func (d *DB) GetThreats(orgID string, limit, offset int) ([]*ThreatRecord, int, 
 		FROM threats t
 		JOIN new_intents ni ON t.intent_id = ni.intent_id
 		WHERE ni.organization_id = $1
+		  AND ($2::bool OR ni.intent_id IN (SELECT user_intent_ids($3)))
 		ORDER BY t.time DESC
-		LIMIT $2 OFFSET $3`,
-		orgID, limit, offset,
+		LIMIT $4 OFFSET $5`,
+		orgID, scope.AllOrg, scope.UserDID, limit, offset,
 	)
 	if err != nil {
 		return nil, 0, err
@@ -3449,39 +3502,7 @@ func (d *DB) GetThreats(orgID string, limit, offset int) ([]*ThreatRecord, int, 
 }
 
 func (d *DB) GetTopThreats(orgID string) ([]*TopThreatRecord, error) {
-	// Counted off new_interactions (one row per deduplicated interaction) rather
-	// than raw COUNT(*) on threats — the threats table can carry duplicate rows
-	// per interaction (see StoreThreat/idx-drift), which previously inflated
-	// this total past what home-metrics/threats-list report.
-	//
-	// Every threat_code with a nonzero count is returned (no LIMIT) — the JOINs
-	// already drop any code with zero occurrences, so there's nothing to filter
-	// after the fact. threats is LEFT JOINed (not INNER) so a threat-flagged
-	// interaction with no matching/resolved threat_code (missing threat_id, or
-	// a threats row whose threat_code was never set) still gets counted, bucketed
-	// under code 0 — the handler renders that bucket as "0000".
-	rows, err := d.conn.Query(`
-		SELECT COALESCE(t.threat_code, 0), COALESCE(tc.title, ''), COUNT(*) AS cnt
-		FROM new_interactions ni
-		LEFT JOIN threats t ON t.id = ni.threat_id
-		LEFT JOIN threat_codes tc ON tc.code = t.threat_code
-		WHERE ni.threat = 1
-		GROUP BY COALESCE(t.threat_code, 0), COALESCE(tc.title, '')
-		ORDER BY cnt DESC`,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var result []*TopThreatRecord
-	for rows.Next() {
-		r := &TopThreatRecord{}
-		if err := rows.Scan(&r.ThreatCode, &r.Title, &r.Count); err != nil {
-			return nil, err
-		}
-		result = append(result, r)
-	}
-	return result, nil
+	return d.topThreats("", "")
 }
 
 // GetTopThreatsByUser is the non-admin counterpart of GetTopThreats — scoped
@@ -3489,15 +3510,35 @@ func (d *DB) GetTopThreats(orgID string) ([]*TopThreatRecord, error) {
 // (intent_id IN user_intents), the same scoping GetUserMetrics already uses
 // for its interaction/threat counts, rather than every threat in the org.
 func (d *DB) GetTopThreatsByUser(userDID, orgID string) ([]*TopThreatRecord, error) {
-	rows, err := d.conn.Query(userScopeIntentsCTE+`
-		SELECT COALESCE(t.threat_code, 0), COALESCE(tc.title, ''), COUNT(*) AS cnt
+	return d.topThreats(userScopeIntentsCTE, "AND ni.intent_id IN (SELECT intent_id FROM user_intents)", userDID, orgID)
+}
+
+// topThreats counts threat interactions per threat code, for GetTopThreats
+// and GetTopThreatsByUser. prefix (e.g. a WITH clause) goes before the query
+// and filter is appended to its WHERE; args are their placeholders' values.
+//
+// Counted off new_interactions (one row per deduplicated interaction) rather
+// than raw COUNT(*) on threats — the threats table can carry duplicate rows
+// per interaction (see StoreThreat/idx-drift), which previously inflated
+// this total past what home-metrics/threats-list report.
+//
+// Every threat_code with a nonzero count is returned (no LIMIT) — the JOINs
+// already drop any code with zero occurrences, so there's nothing to filter
+// after the fact. threats is LEFT JOINed (not INNER) so a threat-flagged
+// interaction with no matching/resolved threat_code (missing threat_id, or
+// a threats row whose threat_code was never set) still gets counted. Those,
+// and every code not in threat_codes, are aggregated into one
+// UnknownThreatCode bucket with an empty title, which the handler fills in.
+func (d *DB) topThreats(prefix, filter string, args ...any) ([]*TopThreatRecord, error) {
+	rows, err := d.conn.Query(prefix+`
+		SELECT COALESCE(tc.code, -1), COALESCE(tc.title, ''), COALESCE(tc.severity, ''), COUNT(*) AS cnt
 		FROM new_interactions ni
 		LEFT JOIN threats t ON t.id = ni.threat_id
 		LEFT JOIN threat_codes tc ON tc.code = t.threat_code
-		WHERE ni.threat = 1 AND ni.intent_id IN (SELECT intent_id FROM user_intents)
-		GROUP BY COALESCE(t.threat_code, 0), COALESCE(tc.title, '')
+		WHERE ni.threat = 1 `+filter+`
+		GROUP BY 1, 2, 3
 		ORDER BY cnt DESC`,
-		userDID, orgID,
+		args...,
 	)
 	if err != nil {
 		return nil, err
@@ -3506,31 +3547,69 @@ func (d *DB) GetTopThreatsByUser(userDID, orgID string) ([]*TopThreatRecord, err
 	var result []*TopThreatRecord
 	for rows.Next() {
 		r := &TopThreatRecord{}
-		if err := rows.Scan(&r.ThreatCode, &r.Title, &r.Count); err != nil {
+		if err := rows.Scan(&r.ThreatCode, &r.Title, &r.Severity, &r.Count); err != nil {
 			return nil, err
 		}
 		result = append(result, r)
 	}
-	return result, nil
+	return result, rows.Err()
+}
+
+// SyncThreatCodes makes threat_codes hold exactly codes: each is inserted or
+// updated, and any code not in the list is deleted (its threats then count as
+// UnknownThreatCode).
+func (d *DB) SyncThreatCodes(codes []ThreatCodeRecord) error {
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	keep := make([]int64, 0, len(codes))
+	for _, c := range codes {
+		if _, err := tx.Exec(`
+			INSERT INTO threat_codes (code, title, severity, description) VALUES ($1, $2, $3, $4)
+			ON CONFLICT (code) DO UPDATE
+			SET title = EXCLUDED.title, severity = EXCLUDED.severity, description = EXCLUDED.description`,
+			c.Code, c.Title, c.Severity, c.Description); err != nil {
+			return fmt.Errorf("upsert threat code %d: %w", c.Code, err)
+		}
+		keep = append(keep, int64(c.Code))
+	}
+	if _, err := tx.Exec(`DELETE FROM threat_codes WHERE code <> ALL($1)`, pq.Array(keep)); err != nil {
+		return fmt.Errorf("delete stale threat codes: %w", err)
+	}
+	return tx.Commit()
 }
 
 func (d *DB) GetThreatCodeDetail(code int) (*ThreatCodeRecord, error) {
 	r := &ThreatCodeRecord{}
 	err := d.conn.QueryRow(`
-		SELECT code, title, description FROM threat_codes WHERE code = $1`, code).
-		Scan(&r.Code, &r.Title, &r.Description)
+		SELECT code, title, severity, description FROM threat_codes WHERE code = $1`, code).
+		Scan(&r.Code, &r.Title, &r.Severity, &r.Description)
 	if err != nil {
 		return nil, err
 	}
 	return r, nil
 }
 
-func (d *DB) GetThreatsByCode(orgID string, code int) ([]*ThreatRecord, int, error) {
+// UnknownThreatCode stands for every threat code not in threat_codes: the
+// "Unknown" bucket of GetTopThreats and GetThreatsByCode.
+const UnknownThreatCode = -1
+
+// unknownThreatCodeFilter matches threats whose code has no threat_codes row
+// when $2 is UnknownThreatCode.
+const unknownThreatCodeFilter = `($2 = -1 AND NOT EXISTS (SELECT 1 FROM threat_codes tc WHERE tc.code = t.threat_code))`
+
+// GetThreatsByCode lists an org's threats with the given code.
+// UnknownThreatCode lists every threat whose code is not in threat_codes.
+func (d *DB) GetThreatsByCode(orgID string, code int, scope Scope) ([]*ThreatRecord, int, error) {
 	var total int
 	err := d.conn.QueryRow(`
 		SELECT COUNT(*) FROM threats t
 		JOIN new_intents ni ON t.intent_id = ni.intent_id
-		WHERE ni.organization_id = $1 AND t.threat_code = $2`, orgID, code).Scan(&total)
+		WHERE ni.organization_id = $1 AND (t.threat_code = $2 OR `+unknownThreatCodeFilter+`)
+		  AND ($3::bool OR ni.intent_id IN (SELECT user_intent_ids($4)))`,
+		orgID, code, scope.AllOrg, scope.UserDID).Scan(&total)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -3538,9 +3617,10 @@ func (d *DB) GetThreatsByCode(orgID string, code int) ([]*ThreatRecord, int, err
 		SELECT t.id, t.intent_id, t.interaction_id, t.time, t.threat_code, t.message
 		FROM threats t
 		JOIN new_intents ni ON t.intent_id = ni.intent_id
-		WHERE ni.organization_id = $1 AND t.threat_code = $2
+		WHERE ni.organization_id = $1 AND (t.threat_code = $2 OR `+unknownThreatCodeFilter+`)
+		  AND ($3::bool OR ni.intent_id IN (SELECT user_intent_ids($4)))
 		ORDER BY t.time DESC`,
-		orgID, code,
+		orgID, code, scope.AllOrg, scope.UserDID,
 	)
 	if err != nil {
 		return nil, 0, err
@@ -3616,6 +3696,7 @@ type AuthEvidenceRecord struct {
 	AuthMethod   string
 	CredentialID string
 	IdentityID   *string
+	IdentityName *string
 	AuthStatus   string
 	KeyVersion   string
 	Destination  string
@@ -3643,11 +3724,12 @@ type AuthEvidenceRecord struct {
 // second finds the other and does the write; until the interaction exists there
 // is no intent to record against, and it returns 0.
 //
-// One INSERT ... ON CONFLICT per intent, so concurrent writes to the same
-// resource cannot drop each other. Lists keep first-seen order, and an intent
-// is never added twice, so running it again changes nothing.
+// One resource_accesses row per (normalized url, intent, credential); the
+// resource it belongs to is decided at read time (resource_access_groups), so
+// nothing here depends on resource_bases. Running it again changes nothing
+// except refreshing a non-empty auth_method.
 func (d *DB) RecordResourceAccess(requestID, destination, credentialID, authMethod string) (int, error) {
-	if destination == "" {
+	if strings.TrimSpace(destination) == "" {
 		return 0, nil
 	}
 	rows, err := d.conn.Query(
@@ -3671,24 +3753,13 @@ func (d *DB) RecordResourceAccess(requestID, destination, credentialID, authMeth
 
 	for _, intentID := range intents {
 		_, err := d.conn.Exec(`
-			INSERT INTO resources AS r (id, name, credentials, intents)
-			VALUES ($1, $1,
-				CASE WHEN $2::text = '' THEN '{}'::jsonb
-				     ELSE jsonb_build_object($2::text, jsonb_build_object('authMethod', $3::text, 'intents', jsonb_build_array($4::text)))
-				END,
-				jsonb_build_array($4::text))
-			ON CONFLICT (id) DO UPDATE SET
-				intents = CASE WHEN r.intents @> jsonb_build_array($4::text) THEN r.intents
-				               ELSE r.intents || jsonb_build_array($4::text) END,
-				credentials = CASE WHEN $2::text = '' THEN r.credentials
-					ELSE jsonb_set(r.credentials, ARRAY[$2::text], jsonb_build_object(
-						'authMethod', $3::text,
-						'intents', CASE
-							WHEN COALESCE(r.credentials->$2::text->'intents', '[]'::jsonb) @> jsonb_build_array($4::text)
-								THEN r.credentials->$2::text->'intents'
-							ELSE COALESCE(r.credentials->$2::text->'intents', '[]'::jsonb) || jsonb_build_array($4::text)
-						END))
-				END`,
+			INSERT INTO resource_accesses AS ra (url, host, path, intent_id, credential_id, auth_method)
+			SELECT p.host || p.path, p.host, p.path, $4, $2, $3
+			FROM resource_url_parts($1) p
+			WHERE p.host <> ''
+			ON CONFLICT (url, intent_id, credential_id) DO UPDATE
+				SET auth_method = EXCLUDED.auth_method
+				WHERE EXCLUDED.auth_method <> '' AND EXCLUDED.auth_method <> ra.auth_method`,
 			destination, credentialID, authMethod, intentID,
 		)
 		if err != nil {
@@ -3720,16 +3791,33 @@ func (d *DB) RecordResourcesForRequest(requestID string) (int, error) {
 	return total, nil
 }
 
-// BackfillResources fills resources from the evidence already stored. It only
-// runs while the table is empty - once both write paths are live they keep it
-// current - so it costs nothing on later starts.
+// BackfillResources fills resource_accesses from the evidence already stored.
+// It only runs while the table is empty - once both write paths are live they
+// keep it current - so it costs nothing on later starts.
+//
+// On that first run it also carries every non-default trust status from the
+// legacy JSONB "resources" table into resource_bases, so statuses admins set
+// before the move are kept. Older deployments' resources table has no
+// trust_status column; then there is nothing to carry and that step is skipped.
 func (d *DB) BackfillResources() (int, error) {
 	var existing bool
-	if err := d.conn.QueryRow(`SELECT EXISTS (SELECT 1 FROM resources)`).Scan(&existing); err != nil {
+	if err := d.conn.QueryRow(`SELECT EXISTS (SELECT 1 FROM resource_accesses)`).Scan(&existing); err != nil {
 		return 0, err
 	}
 	if existing {
 		return 0, nil
+	}
+	if _, err := d.conn.Exec(`DO $$ BEGIN
+		IF EXISTS (SELECT 1 FROM information_schema.columns
+		           WHERE table_schema = current_schema()
+		             AND table_name = 'resources' AND column_name = 'trust_status') THEN
+			INSERT INTO resource_bases (base_url, name, trust_status)
+			SELECT id, '', trust_status FROM resources
+			WHERE trust_status <> 'Unreviewed' AND (resource_url_parts(id)).host <> ''
+			ON CONFLICT (host, path_prefix) DO NOTHING;
+		END IF;
+	END $$`); err != nil {
+		return 0, fmt.Errorf("carry legacy trust statuses: %w", err)
 	}
 	// Oldest first, so lists keep the order intents happened in.
 	evidence, err := d.serverOutEvidence(`
@@ -3753,16 +3841,35 @@ func (d *DB) BackfillResources() (int, error) {
 	return total, nil
 }
 
-// ResourceSummary is a resource with its counts.
+// Trust statuses an admin can set on a resource. Every resource starts
+// ResourceUnreviewed.
+const (
+	ResourceUnreviewed = "Unreviewed"
+	ResourceFlagged    = "Flagged"
+	ResourceTrusted    = "Trusted"
+)
+
+var ValidResourceTrustStatuses = map[string]bool{
+	ResourceUnreviewed: true,
+	ResourceFlagged:    true,
+	ResourceTrusted:    true,
+}
+
+// ResourceSummary is a resource (a base from resource_bases, or a host no
+// base matches) with its counts across every URL grouped under it. URLs is
+// only filled by GetIntentResources: the full URLs that one intent hit.
 type ResourceSummary struct {
 	ID              string
 	Name            string
+	TrustStatus     string
 	IntentCount     int
 	CredentialCount int
+	URLs            []string
 }
 
 // ResourceIntent is one intent that reached a resource, with the credentials
-// it reached it with (empty when it went without one).
+// it reached it with (empty when it went without one) and the full URLs under
+// the resource it hit.
 type ResourceIntent struct {
 	IntentID       string
 	InitiatorDID   string
@@ -3773,6 +3880,7 @@ type ResourceIntent struct {
 	ThreatDetected bool
 	StartedAt      sql.NullTime
 	CredentialIDs  []string
+	URLs           []string
 }
 
 // ResourceCredential is one credential used against a resource, with the
@@ -3784,23 +3892,46 @@ type ResourceCredential struct {
 	Status       string
 }
 
-const resourceSummaryColumns = `
-	id, name, jsonb_array_length(intents),
-	(SELECT COUNT(*) FROM jsonb_object_keys(credentials))`
+// resourceSummarySelect aggregates resource_access_groups (alias g) into one
+// row per resource; callers add WHERE and must GROUP BY resourceSummaryGroup.
+const resourceSummarySelect = `
+	SELECT g.resource_id, g.resource_name, g.trust_status,
+	       COUNT(DISTINCT g.intent_id),
+	       COUNT(DISTINCT g.credential_id) FILTER (WHERE g.credential_id <> '')`
 
-func (d *DB) CountResources() (int, error) {
+const resourceSummaryGroup = ` GROUP BY g.resource_id, g.resource_name, g.trust_status`
+
+func scanResourceSummary(sc interface{ Scan(...any) error }, extra ...any) (*ResourceSummary, error) {
+	r := &ResourceSummary{}
+	dest := append([]any{&r.ID, &r.Name, &r.TrustStatus, &r.IntentCount, &r.CredentialCount}, extra...)
+	if err := sc.Scan(dest...); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// CountResources counts resources; with trustStatus set, only those with
+// that trust status.
+func (d *DB) CountResources(trustStatus string) (int, error) {
 	var total int
-	err := d.conn.QueryRow(`SELECT COUNT(*) FROM resources`).Scan(&total)
+	err := d.conn.QueryRow(`
+		SELECT COUNT(*) FROM (
+			SELECT g.resource_id FROM resource_access_groups g
+			WHERE $1::text = '' OR g.trust_status = $1::text
+			GROUP BY g.resource_id
+		) s`, trustStatus).Scan(&total)
 	return total, err
 }
 
-// ListResources returns a page of resources, most-used first.
-func (d *DB) ListResources(limit, offset int) ([]*ResourceSummary, error) {
-	rows, err := d.conn.Query(`SELECT`+resourceSummaryColumns+`
-		FROM resources
-		ORDER BY jsonb_array_length(intents) DESC, id
-		LIMIT $1 OFFSET $2`,
-		limit, offset,
+// ListResources returns a page of resources, most-used first; with
+// trustStatus set, only those with that trust status.
+func (d *DB) ListResources(trustStatus string, limit, offset int) ([]*ResourceSummary, error) {
+	rows, err := d.conn.Query(resourceSummarySelect+`
+		FROM resource_access_groups g
+		WHERE $1::text = '' OR g.trust_status = $1::text`+resourceSummaryGroup+`
+		ORDER BY 4 DESC, g.resource_id
+		LIMIT $2 OFFSET $3`,
+		trustStatus, limit, offset,
 	)
 	if err != nil {
 		return nil, err
@@ -3808,8 +3939,8 @@ func (d *DB) ListResources(limit, offset int) ([]*ResourceSummary, error) {
 	defer rows.Close()
 	out := []*ResourceSummary{}
 	for rows.Next() {
-		r := &ResourceSummary{}
-		if err := rows.Scan(&r.ID, &r.Name, &r.IntentCount, &r.CredentialCount); err != nil {
+		r, err := scanResourceSummary(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -3817,36 +3948,83 @@ func (d *DB) ListResources(limit, offset int) ([]*ResourceSummary, error) {
 	return out, rows.Err()
 }
 
-// GetResource returns resource id, or nil when there is none.
+// GetResource returns resource id, or nil when no access is grouped under it.
 func (d *DB) GetResource(id string) (*ResourceSummary, error) {
-	r := &ResourceSummary{}
-	err := d.conn.QueryRow(`SELECT`+resourceSummaryColumns+` FROM resources WHERE id = $1`, id).
-		Scan(&r.ID, &r.Name, &r.IntentCount, &r.CredentialCount)
+	r, err := scanResourceSummary(d.conn.QueryRow(resourceSummarySelect+`
+		FROM resource_access_groups g
+		WHERE g.resource_id = $1`+resourceSummaryGroup, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
+	return r, err
+}
+
+// SetResourceTrustStatus sets resource id's trust_status and returns the
+// updated resource, or nil when there is no such resource. status must be
+// in ValidResourceTrustStatuses.
+//
+// The status lives on resource_bases. A resource that is a base is updated in
+// place; a host no base matches gets a host-level base created for it (the
+// grouping is unchanged: a host-level base groups exactly that host's
+// unmatched URLs).
+func (d *DB) SetResourceTrustStatus(id, status string) (*ResourceSummary, error) {
+	existing, err := d.GetResource(id)
+	if err != nil || existing == nil {
+		return nil, err
+	}
+	if _, err := d.conn.Exec(`
+		INSERT INTO resource_bases (base_url, name, trust_status) VALUES ($1, $2, $3)
+		ON CONFLICT (host, path_prefix) DO UPDATE SET trust_status = EXCLUDED.trust_status`,
+		id, existing.Name, status); err != nil {
+		return nil, err
+	}
+	return d.GetResource(id)
+}
+
+// GetIntentResources returns every resource reached while serving intent
+// intentID, with its trust status and counts across all intents, most-used
+// first. URLs holds the full URLs this intent hit under each resource.
+func (d *DB) GetIntentResources(intentID string) ([]*ResourceSummary, error) {
+	rows, err := d.conn.Query(resourceSummarySelect+`,
+	       ARRAY_AGG(DISTINCT g.url) FILTER (WHERE g.intent_id = $1)
+		FROM resource_access_groups g
+		WHERE g.resource_id IN (SELECT resource_id FROM resource_access_groups WHERE intent_id = $1)`+
+		resourceSummaryGroup+`
+		ORDER BY 4 DESC, g.resource_id`,
+		intentID,
+	)
 	if err != nil {
 		return nil, err
 	}
-	return r, nil
+	defer rows.Close()
+	out := []*ResourceSummary{}
+	for rows.Next() {
+		var urls []string
+		r, err := scanResourceSummary(rows, pq.Array(&urls))
+		if err != nil {
+			return nil, err
+		}
+		r.URLs = urls
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 // GetResourceIntents returns a page of the intents that reached resource id,
 // newest first. The total is GetResource's IntentCount. An intent missing
-// from new_intents is still listed, with only its id and credentials.
+// from new_intents is still listed, with only its id, credentials and URLs.
 func (d *DB) GetResourceIntents(id string, limit, offset int) ([]*ResourceIntent, error) {
 	rows, err := d.conn.Query(`
-		SELECT ri.intent_id, COALESCE(ni.initiator_did, ''), COALESCE(ni.initiator_name, ''),
+		SELECT g.intent_id, COALESCE(ni.initiator_did, ''), COALESCE(ni.initiator_name, ''),
 		       COALESCE(ni.status, ''), COALESCE(ni.review_status, 'Unreviewed'), COALESCE(ni.flow_type, ''),
 		       COALESCE(ni.threat_detected, 0) = 1, ni.started_at,
-		       ARRAY(SELECT c.key FROM jsonb_each(r.credentials) AS c
-		             WHERE COALESCE(c.value->'intents', '[]'::jsonb) @> jsonb_build_array(ri.intent_id)
-		             ORDER BY c.key)
-		FROM resources r
-		CROSS JOIN LATERAL jsonb_array_elements_text(r.intents) AS ri(intent_id)
-		LEFT JOIN new_intents ni ON ni.intent_id = ri.intent_id
-		WHERE r.id = $1
-		ORDER BY ni.started_at DESC NULLS LAST, ri.intent_id
+		       ARRAY_AGG(DISTINCT g.credential_id) FILTER (WHERE g.credential_id <> ''),
+		       ARRAY_AGG(DISTINCT g.url)
+		FROM resource_access_groups g
+		LEFT JOIN new_intents ni ON ni.intent_id = g.intent_id
+		WHERE g.resource_id = $1
+		GROUP BY g.intent_id, ni.intent_id
+		ORDER BY ni.started_at DESC NULLS LAST, g.intent_id
 		LIMIT $2 OFFSET $3`,
 		id, limit, offset,
 	)
@@ -3858,7 +4036,7 @@ func (d *DB) GetResourceIntents(id string, limit, offset int) ([]*ResourceIntent
 	for rows.Next() {
 		r := &ResourceIntent{}
 		if err := rows.Scan(&r.IntentID, &r.InitiatorDID, &r.InitiatorName, &r.Status, &r.ReviewStatus,
-			&r.FlowType, &r.ThreatDetected, &r.StartedAt, pq.Array(&r.CredentialIDs)); err != nil {
+			&r.FlowType, &r.ThreatDetected, &r.StartedAt, pq.Array(&r.CredentialIDs), pq.Array(&r.URLs)); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -3868,16 +4046,18 @@ func (d *DB) GetResourceIntents(id string, limit, offset int) ([]*ResourceIntent
 
 // GetResourceCredentials returns a page of the credentials used against
 // resource id, most-used first. The total is GetResource's CredentialCount.
+// AuthMethod is the most recently recorded one.
 func (d *DB) GetResourceCredentials(id string, limit, offset int) ([]*ResourceCredential, error) {
 	rows, err := d.conn.Query(`
-		SELECT c.credential_id, COALESCE(c.info->>'authMethod', ''),
-		       jsonb_array_length(COALESCE(c.info->'intents', '[]'::jsonb)) AS intent_count,
+		SELECT g.credential_id,
+		       (ARRAY_AGG(g.auth_method ORDER BY g.first_seen DESC) FILTER (WHERE g.auth_method <> ''))[1],
+		       COUNT(DISTINCT g.intent_id) AS intent_count,
 		       COALESCE(cs.status, 'active')
-		FROM resources r
-		CROSS JOIN LATERAL jsonb_each(r.credentials) AS c(credential_id, info)
-		LEFT JOIN credentials cs ON cs.credential_id = c.credential_id
-		WHERE r.id = $1
-		ORDER BY intent_count DESC, c.credential_id
+		FROM resource_access_groups g
+		LEFT JOIN credentials cs ON cs.credential_id = g.credential_id
+		WHERE g.resource_id = $1 AND g.credential_id <> ''
+		GROUP BY g.credential_id, cs.status
+		ORDER BY intent_count DESC, g.credential_id
 		LIMIT $2 OFFSET $3`,
 		id, limit, offset,
 	)
@@ -3888,9 +4068,11 @@ func (d *DB) GetResourceCredentials(id string, limit, offset int) ([]*ResourceCr
 	out := []*ResourceCredential{}
 	for rows.Next() {
 		r := &ResourceCredential{}
-		if err := rows.Scan(&r.CredentialID, &r.AuthMethod, &r.IntentCount, &r.Status); err != nil {
+		var authMethod sql.NullString
+		if err := rows.Scan(&r.CredentialID, &authMethod, &r.IntentCount, &r.Status); err != nil {
 			return nil, err
 		}
+		r.AuthMethod = authMethod.String
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -3902,6 +4084,7 @@ type CredentialSummary struct {
 	CredentialID string
 	AuthMethod   string
 	IdentityID   *string
+	IdentityName *string
 	Sources      []string
 	RequestCount int
 	IntentCount  int
@@ -3962,21 +4145,30 @@ type CredentialActor struct {
 
 // credentialUsesCTE yields uses: one row per auth_evidence row carrying a
 // credential (only credential $1 when $1 is not empty), joined to the
-// interaction it was observed on; and actors: the type of every actor in uses.
+// interaction it was observed on and that interaction's intent; and actors:
+// the type of every actor in uses.
 //
 // The actor is whoever presented the credential. At server_out that is the
 // server answering the hop (interacted_to), calling its own backend; at every
 // other source it is the hop's initiator. Evidence whose interaction has not
 // landed yet counts as a request with no intent and no actor.
+//
+// initiator_did is the user who started the intent the use belongs to. That
+// user counts among the credential's users even when they never presented it
+// themselves: the credential was used on their behalf.
 const credentialUsesCTE = `
 	WITH uses AS (
-		SELECT e.credential_id, e.auth_method, e.identity_id, e.source, e.request_id,
+		SELECT e.credential_id, e.auth_method, e.identity_id, e.identity_name, e.source, e.request_id,
+		       COALESCE(e.destination, '') AS destination,
 		       COALESCE(e.observed_at, i.time) AS used_at,
 		       NULLIF(i.intent_id, '') AS intent_id,
 		       NULLIF(CASE WHEN e.source = 'server_out' THEN i.interacted_to_did ELSE i.initiator_did END, '') AS actor_did,
-		       CASE WHEN e.source = 'server_out' THEN i.interacted_to_name ELSE i.initiator_name END AS actor_name
+		       CASE WHEN e.source = 'server_out' THEN i.interacted_to_name ELSE i.initiator_name END AS actor_name,
+		       NULLIF(ni.initiator_did, '') AS initiator_did,
+		       ni.initiator_name AS initiator_name
 		FROM auth_evidence e
 		LEFT JOIN new_interactions i ON i.signature = e.request_id
+		LEFT JOIN new_intents ni ON ni.intent_id = NULLIF(i.intent_id, '')
 		WHERE COALESCE(e.credential_id, '') <> '' AND ($1::text = '' OR e.credential_id = $1::text)
 	), actors AS (
 		SELECT DISTINCT actor_did AS did,
@@ -3992,10 +4184,13 @@ const credentialSummarySelect = `
 	SELECT u.credential_id,
 	       COALESCE((array_agg(u.auth_method ORDER BY u.used_at DESC NULLS LAST))[1], ''),
 	       (array_agg(u.identity_id ORDER BY u.used_at DESC NULLS LAST) FILTER (WHERE u.identity_id IS NOT NULL))[1],
+	       (array_agg(u.identity_name ORDER BY u.used_at DESC NULLS LAST) FILTER (WHERE u.identity_name IS NOT NULL))[1],
 	       array_agg(DISTINCT u.source ORDER BY u.source),
 	       COUNT(DISTINCT u.request_id),
 	       COUNT(DISTINCT u.intent_id),
-	       COUNT(DISTINCT u.actor_did) FILTER (WHERE a.type = 'user'),
+	       (SELECT COUNT(DISTINCT d) FROM unnest(
+	           array_agg(u.actor_did) FILTER (WHERE a.type = 'user') ||
+	           array_agg(u.initiator_did) FILTER (WHERE u.initiator_did IS NOT NULL)) d),
 	       COUNT(DISTINCT u.actor_did) FILTER (WHERE a.type = 'agent'),
 	       COUNT(DISTINCT u.actor_did) FILTER (WHERE a.type = 'tool'),
 	       MIN(u.used_at), MAX(u.used_at),
@@ -4007,7 +4202,7 @@ const credentialSummarySelect = `
 
 func scanCredentialSummary(s interface{ Scan(...any) error }) (*CredentialSummary, error) {
 	c := &CredentialSummary{}
-	err := s.Scan(&c.CredentialID, &c.AuthMethod, &c.IdentityID, pq.Array(&c.Sources),
+	err := s.Scan(&c.CredentialID, &c.AuthMethod, &c.IdentityID, &c.IdentityName, pq.Array(&c.Sources),
 		&c.RequestCount, &c.IntentCount, &c.UserCount, &c.AgentCount, &c.ToolCount,
 		&c.FirstUsedAt, &c.LastUsedAt,
 		&c.Status, &c.StatusReason, &c.StatusUpdatedBy, &c.StatusUpdatedAt)
@@ -4099,18 +4294,28 @@ func (d *DB) GetCredentialIntents(id string, limit, offset int) ([]*CredentialIn
 }
 
 // GetCredentialActors returns every user, agent and tool that presented
-// credential id, most recently first. Name is the latest non-empty name the
-// actor was recorded under.
+// credential id, plus the initiator of every intent it was used in (as a
+// user), most recently first. Name is the latest non-empty name the actor was
+// recorded under. A DID that is both an initiator and a presenting actor is
+// listed once, as a user.
 func (d *DB) GetCredentialActors(id string) ([]*CredentialActor, error) {
-	rows, err := d.conn.Query(credentialUsesCTE+`
-		SELECT u.actor_did, a.type,
-		       COALESCE((array_agg(u.actor_name ORDER BY u.used_at DESC NULLS LAST)
-		                 FILTER (WHERE COALESCE(u.actor_name, '') <> ''))[1], ''),
-		       COUNT(DISTINCT u.request_id), COUNT(DISTINCT u.intent_id), MAX(u.used_at)
-		FROM uses u
-		JOIN actors a ON a.did = u.actor_did
-		GROUP BY u.actor_did, a.type
-		ORDER BY MAX(u.used_at) DESC NULLS LAST, u.actor_did`,
+	rows, err := d.conn.Query(credentialUsesCTE+`, involved AS (
+			SELECT u.actor_did AS did, a.type, u.actor_name AS name, u.request_id, u.intent_id, u.used_at
+			FROM uses u
+			JOIN actors a ON a.did = u.actor_did
+			UNION ALL
+			SELECT u.initiator_did, 'user', u.initiator_name, u.request_id, u.intent_id, u.used_at
+			FROM uses u
+			WHERE u.initiator_did IS NOT NULL
+		)
+		SELECT v.did,
+		       CASE WHEN bool_or(v.type = 'user') THEN 'user' ELSE MIN(v.type) END,
+		       COALESCE((array_agg(v.name ORDER BY v.used_at DESC NULLS LAST)
+		                 FILTER (WHERE COALESCE(v.name, '') <> ''))[1], ''),
+		       COUNT(DISTINCT v.request_id), COUNT(DISTINCT v.intent_id), MAX(v.used_at)
+		FROM involved v
+		GROUP BY v.did
+		ORDER BY MAX(v.used_at) DESC NULLS LAST, v.did`,
 		id,
 	)
 	if err != nil {
@@ -4124,6 +4329,92 @@ func (d *DB) GetCredentialActors(id string) ([]*CredentialActor, error) {
 			return nil, err
 		}
 		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// CredentialResource is one resource (app) a credential was used against.
+// IntentCount and URLs cover only this credential's uses of it.
+type CredentialResource struct {
+	ResourceID  string
+	Name        string
+	TrustStatus string
+	IntentCount int
+	URLs        []string
+	FirstSeenAt sql.NullTime
+	LastSeenAt  sql.NullTime
+}
+
+// GetCredentialResources returns every resource credential id was used
+// against, most-used first. Only accesses whose interaction has landed are
+// here (see RecordResourceAccess); GetCredentialDestinations has the rest.
+func (d *DB) GetCredentialResources(id string) ([]*CredentialResource, error) {
+	rows, err := d.conn.Query(`
+		SELECT g.resource_id, g.resource_name, g.trust_status,
+		       COUNT(DISTINCT g.intent_id) AS intent_count,
+		       ARRAY_AGG(DISTINCT g.url),
+		       MIN(g.first_seen), MAX(g.first_seen)
+		FROM resource_access_groups g
+		WHERE g.credential_id = $1
+		GROUP BY g.resource_id, g.resource_name, g.trust_status
+		ORDER BY intent_count DESC, g.resource_id`,
+		id,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*CredentialResource{}
+	for rows.Next() {
+		r := &CredentialResource{}
+		if err := rows.Scan(&r.ResourceID, &r.Name, &r.TrustStatus, &r.IntentCount,
+			pq.Array(&r.URLs), &r.FirstSeenAt, &r.LastSeenAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// CredentialDestination is one resource a credential was sent to, grouped by
+// resource_for_url (the same grouping warning 5105 counts), with the raw
+// destinations the observer reported under it in URLs.
+type CredentialDestination struct {
+	ResourceID   string
+	Name         string
+	TrustStatus  string
+	URLs         []string
+	RequestCount int
+	IntentCount  int
+	LastUsedAt   sql.NullTime
+}
+
+// GetCredentialDestinations returns every resource credential id was sent
+// to, most recently used first. Read straight from auth_evidence, so it
+// includes requests whose interaction has not landed yet (IntentCount 0).
+func (d *DB) GetCredentialDestinations(id string) ([]*CredentialDestination, error) {
+	rows, err := d.conn.Query(credentialUsesCTE+`
+		SELECT r.resource_id, r.resource_name, r.trust_status, ARRAY_AGG(DISTINCT u.destination),
+		       COUNT(DISTINCT u.request_id), COUNT(DISTINCT u.intent_id), MAX(u.used_at)
+		FROM uses u
+		CROSS JOIN LATERAL resource_for_url(u.destination) r
+		WHERE u.source = 'server_out' AND u.destination <> '' AND r.resource_id <> ''
+		GROUP BY r.resource_id, r.resource_name, r.trust_status
+		ORDER BY MAX(u.used_at) DESC NULLS LAST, r.resource_id`,
+		id,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*CredentialDestination{}
+	for rows.Next() {
+		r := &CredentialDestination{}
+		if err := rows.Scan(&r.ResourceID, &r.Name, &r.TrustStatus, pq.Array(&r.URLs),
+			&r.RequestCount, &r.IntentCount, &r.LastUsedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
 	}
 	return out, rows.Err()
 }
@@ -4146,7 +4437,8 @@ type PresentedCredential struct {
 // credential is listed for an actor exactly when that actor is among its
 // users or agents on /credential-info.
 const (
-	presentedByUser  = ` WHERE u.actor_did IN (SELECT user_did_set($2))` // any DID of the user holding $2
+	// any DID of the user holding $2, as presenter or as the intent's initiator
+	presentedByUser  = ` WHERE (u.actor_did IN (SELECT user_did_set($2)) OR u.initiator_did IN (SELECT user_did_set($2)))`
 	presentedByAgent = ` WHERE u.actor_did = $2`
 )
 
@@ -4264,12 +4556,12 @@ func (d *DB) serverOutEvidence(query string, args ...any) ([]*AuthEvidenceRecord
 func (d *DB) StoreAuthEvidence(r *AuthEvidenceRecord, orgID string) (inserted bool, err error) {
 	res, err := d.conn.Exec(`
 		INSERT INTO auth_evidence
-		  (request_id, source, run_id, auth_method, credential_id, identity_id,
+		  (request_id, source, run_id, auth_method, credential_id, identity_id, identity_name,
 		   auth_status, key_version, destination, organization_id, observed_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-		        COALESCE(to_timestamp($11), NOW()))
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+		        COALESCE(to_timestamp($12), NOW()))
 		ON CONFLICT (request_id, source, destination) DO NOTHING`,
-		r.RequestID, r.Source, r.RunID, r.AuthMethod, r.CredentialID, r.IdentityID,
+		r.RequestID, r.Source, r.RunID, r.AuthMethod, r.CredentialID, r.IdentityID, r.IdentityName,
 		r.AuthStatus, r.KeyVersion, r.Destination, orgID, r.ObservedAt,
 	)
 	if err != nil {
@@ -4292,7 +4584,7 @@ func (d *DB) StoreAuthEvidence(r *AuthEvidenceRecord, orgID string) (inserted bo
 func (d *DB) GetAuthEvidenceByIntent(intentID string) (map[string][]*AuthEvidenceRecord, error) {
 	rows, err := d.conn.Query(`
 		SELECT DISTINCT e.request_id, e.source, COALESCE(e.run_id, ''),
-		       COALESCE(e.auth_method, ''), COALESCE(e.credential_id, ''), e.identity_id,
+		       COALESCE(e.auth_method, ''), COALESCE(e.credential_id, ''), e.identity_id, e.identity_name,
 		       COALESCE(e.auth_status, ''), COALESCE(e.key_version, ''), COALESCE(e.destination, ''),
 		       EXTRACT(EPOCH FROM e.observed_at)::float8
 		FROM auth_evidence e
@@ -4311,7 +4603,7 @@ func (d *DB) GetAuthEvidenceByIntent(intentID string) (map[string][]*AuthEvidenc
 	for rows.Next() {
 		r := &AuthEvidenceRecord{}
 		if err := rows.Scan(&r.RequestID, &r.Source, &r.RunID, &r.AuthMethod,
-			&r.CredentialID, &r.IdentityID, &r.AuthStatus, &r.KeyVersion, &r.Destination, &r.ObservedAt); err != nil {
+			&r.CredentialID, &r.IdentityID, &r.IdentityName, &r.AuthStatus, &r.KeyVersion, &r.Destination, &r.ObservedAt); err != nil {
 			return nil, err
 		}
 		out[r.RequestID] = append(out[r.RequestID], r)

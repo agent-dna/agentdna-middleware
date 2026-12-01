@@ -1,10 +1,13 @@
 package handler
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"sort"
+	"strings"
 	"time"
 
 	"agentdna-ratelimit-auth/db"
@@ -20,6 +23,7 @@ type authEvidenceInput struct {
 	AuthMethod   string  `json:"auth_method"`
 	CredentialID string  `json:"credential_id"`
 	IdentityID   *string `json:"identity_id"`
+	IdentityName *string `json:"identity_name"`
 	AuthStatus   string  `json:"auth_status"`
 	KeyVersion   string  `json:"key_version"`
 	Destination  string  `json:"destination"`
@@ -48,10 +52,20 @@ func (h *Handler) StoreAuthEvidence(c *gin.Context) {
 		return
 	}
 
+	raw, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		log.Printf("[auth-evidence] store: read body failed org=%s err=%v", user.OrgID, err)
+		c.JSON(http.StatusBadRequest, Response{Status: false, Message: "invalid body"})
+		return
+	}
+	// The body exactly as the observer sent it, before any field is dropped
+	// by the struct below.
+	log.Printf("[auth-evidence] store: raw body org=%s: %s", user.OrgID, raw)
+
 	var body struct {
 		Records []authEvidenceInput `json:"records"`
 	}
-	if err := c.ShouldBindJSON(&body); err != nil {
+	if err := json.Unmarshal(raw, &body); err != nil {
 		log.Printf("[auth-evidence] store: invalid body org=%s err=%v", user.OrgID, err)
 		c.JSON(http.StatusBadRequest, Response{Status: false, Message: "invalid body"})
 		return
@@ -59,9 +73,11 @@ func (h *Handler) StoreAuthEvidence(c *gin.Context) {
 	log.Printf("[auth-evidence] store: received %d record(s) org=%s", len(body.Records), user.OrgID)
 
 	stored := 0
+	var storedRequests []string // for one warnings recompute after the batch
+	var rejectedCreds []string  // keys with a newly stored rejection, checked for auto-flagging
 	for idx, in := range body.Records {
-		log.Printf("[auth-evidence] store: record[%d] request_id=%q source=%q run_id=%q auth_method=%q credential_id=%q identity_id=%s auth_status=%q key_version=%q destination=%q observed_at=%s",
-			idx, in.RequestID, in.Source, in.RunID, in.AuthMethod, in.CredentialID, logStrPtr(in.IdentityID),
+		log.Printf("[auth-evidence] store: record[%d] request_id=%q source=%q run_id=%q auth_method=%q credential_id=%q identity_id=%s identity_name=%s auth_status=%q key_version=%q destination=%q observed_at=%s",
+			idx, in.RequestID, in.Source, in.RunID, in.AuthMethod, in.CredentialID, logStrPtr(in.IdentityID), logStrPtr(in.IdentityName),
 			in.AuthStatus, in.KeyVersion, in.Destination, logFloatPtr(in.ObservedAt))
 		if in.RequestID == "" || in.Source == "" {
 			log.Printf("[auth-evidence] store: record[%d] SKIPPED: request_id and source are required", idx)
@@ -74,6 +90,7 @@ func (h *Handler) StoreAuthEvidence(c *gin.Context) {
 			AuthMethod:   in.AuthMethod,
 			CredentialID: in.CredentialID,
 			IdentityID:   in.IdentityID,
+			IdentityName: in.IdentityName,
 			AuthStatus:   in.AuthStatus,
 			KeyVersion:   in.KeyVersion,
 			Destination:  in.Destination,
@@ -88,12 +105,27 @@ func (h *Handler) StoreAuthEvidence(c *gin.Context) {
 		default:
 			log.Printf("[auth-evidence] store: record[%d] request_id=%q stored", idx, in.RequestID)
 			stored++
+			storedRequests = append(storedRequests, record.RequestID)
+			if record.CredentialID != "" && strings.EqualFold(strings.TrimSpace(record.AuthStatus), "rejected") {
+				rejectedCreds = append(rejectedCreds, record.CredentialID)
+			}
 			if record.Source == SourceServerOut {
 				h.recordResourceAccess(idx, record)
 			}
 		}
 	}
 	log.Printf("[auth-evidence] store: stored %d of %d record(s) org=%s", stored, len(body.Records), user.OrgID)
+
+	// A key over the rejection limit is flagged first, so the recompute below
+	// already sees it as flagged (5107).
+	h.flagCredentialsOnRejections(rejectedCreds)
+
+	// Any source, not only server_out: credential rules need every record.
+	// When the interaction has not landed yet this finds nothing, and the
+	// intent-side recompute covers it.
+	if len(storedRequests) > 0 {
+		h.recomputeWarnings(storedRequests, "", "")
+	}
 
 	c.JSON(http.StatusOK, Response{Status: true, Data: gin.H{"stored": stored}})
 }
@@ -123,6 +155,7 @@ type authEvidenceRow struct {
 	AuthMethod   string     `json:"authMethod"`
 	CredentialID string     `json:"credentialID"`
 	IdentityID   *string    `json:"identityID"`
+	IdentityName *string    `json:"identityName"`
 	AuthStatus   string     `json:"authStatus"`
 	KeyVersion   string     `json:"keyVersion"`
 	Destination  string     `json:"destination"`
@@ -177,6 +210,7 @@ func buildIntentAuthEvidence(
 				AuthMethod:   r.AuthMethod,
 				CredentialID: r.CredentialID,
 				IdentityID:   r.IdentityID,
+				IdentityName: r.IdentityName,
 				AuthStatus:   r.AuthStatus,
 				KeyVersion:   r.KeyVersion,
 				Destination:  r.Destination,
@@ -223,7 +257,6 @@ func buildIntentAuthEvidence(
 //	GET /dashboard/v1/intent-auth-evidence?intentID=<intentID>
 func (h *Handler) IntentAuthEvidence(c *gin.Context) {
 	intentID := c.Query("intentID")
-	orgID := c.GetString(CtxOrgID)
 	if intentID == "" {
 		c.JSON(http.StatusBadRequest, Response{Status: false, Message: "intentID is required"})
 		return
@@ -234,8 +267,7 @@ func (h *Handler) IntentAuthEvidence(c *gin.Context) {
 		c.JSON(http.StatusNotFound, Response{Status: false, Message: "intent not found"})
 		return
 	}
-	if intent.OrgID != orgID {
-		c.JSON(http.StatusForbidden, Response{Status: false, Message: "not authorized"})
+	if !h.authorizeIntent(c, intentID, intent.OrgID) {
 		return
 	}
 
@@ -284,8 +316,8 @@ func logEvidenceForIntent(tag, intentID string, interactions []*db.InteractionRe
 			continue
 		}
 		for _, r := range recs {
-			log.Printf("[auth-evidence] %s: intent=%s interaction=%s source=%q auth_method=%q credential_id=%q identity_id=%s auth_status=%q key_version=%q destination=%q observed_at=%s",
-				tag, intentID, i.InteractionID, r.Source, r.AuthMethod, r.CredentialID, logStrPtr(r.IdentityID),
+			log.Printf("[auth-evidence] %s: intent=%s interaction=%s source=%q auth_method=%q credential_id=%q identity_id=%s identity_name=%s auth_status=%q key_version=%q destination=%q observed_at=%s",
+				tag, intentID, i.InteractionID, r.Source, r.AuthMethod, r.CredentialID, logStrPtr(r.IdentityID), logStrPtr(r.IdentityName),
 				r.AuthStatus, r.KeyVersion, r.Destination, logFloatPtr(r.ObservedAt))
 		}
 	}

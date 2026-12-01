@@ -29,6 +29,7 @@ func credentialSummaryJSON(c *db.CredentialSummary) gin.H {
 		"credentialID": c.CredentialID,
 		"authMethod":   c.AuthMethod,
 		"identityID":   c.IdentityID,
+		"identityName": c.IdentityName,
 		"sources":      sources,
 		"requestCount": c.RequestCount,
 		"intentCount":  c.IntentCount,
@@ -108,7 +109,9 @@ func (h *Handler) CredentialsList(c *gin.Context) {
 
 // CredentialInfo handles GET /dashboard/v1/credential-info?credentialID=
 // &intentsPage=&intentsPageSize=: one credential, a page of the intents it was
-// used in, and every user, agent and tool that presented it.
+// used in, every user, agent and tool that presented it (users also include
+// each intent's initiator), the resources (apps) it was used against, and the
+// raw destinations it was sent to.
 func (h *Handler) CredentialInfo(c *gin.Context) {
 	credentialID := c.Query("credentialID")
 	if credentialID == "" {
@@ -137,7 +140,55 @@ func (h *Handler) CredentialInfo(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to fetch credential users: %v", err)})
 		return
 	}
+	resources, err := h.db.GetCredentialResources(credentialID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to fetch credential resources: %v", err)})
+		return
+	}
+	destinations, err := h.db.GetCredentialDestinations(credentialID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to fetch credential destinations: %v", err)})
+		return
+	}
 
+	resourceList := make([]gin.H, 0, len(resources))
+	for _, r := range resources {
+		urls := r.URLs
+		if urls == nil {
+			urls = []string{}
+		}
+		resourceList = append(resourceList, gin.H{
+			"resourceID":  r.ResourceID,
+			"name":        r.Name,
+			"trustStatus": r.TrustStatus,
+			"intentCount": r.IntentCount,
+			"urls":        urls,
+			"firstSeenAt": timeOrNil(r.FirstSeenAt),
+			"lastSeenAt":  timeOrNil(r.LastSeenAt),
+		})
+	}
+	destinationList := make([]gin.H, 0, len(destinations))
+	for _, d := range destinations {
+		urls := d.URLs
+		if urls == nil {
+			urls = []string{}
+		}
+		destinationList = append(destinationList, gin.H{
+			"resourceID":   d.ResourceID,
+			"name":         d.Name,
+			"trustStatus":  d.TrustStatus,
+			"urls":         urls,
+			"requestCount": d.RequestCount,
+			"intentCount":  d.IntentCount,
+			"lastUsedAt":   timeOrNil(d.LastUsedAt),
+		})
+	}
+
+	intentIDs := make([]string, 0, len(intents))
+	for _, i := range intents {
+		intentIDs = append(intentIDs, i.IntentID)
+	}
+	warnings := h.intentWarnings(intentIDs)
 	intentList := make([]gin.H, 0, len(intents))
 	for _, i := range intents {
 		intentList = append(intentList, gin.H{
@@ -147,6 +198,7 @@ func (h *Handler) CredentialInfo(c *gin.Context) {
 			"status":         i.Status,
 			"reviewStatus":   i.ReviewStatus,
 			"threatDetected": i.ThreatDetected,
+			"warnings":       warnings[i.IntentID],
 			"startedAt":      timeOrNil(i.StartedAt),
 			"requestCount":   i.RequestCount,
 			"lastUsedAt":     timeOrNil(i.LastUsedAt),
@@ -171,6 +223,8 @@ func (h *Handler) CredentialInfo(c *gin.Context) {
 	data["agents"] = byType["agent"]
 	data["tools"] = byType["tool"]
 	data["unknown"] = byType["unknown"]
+	data["resources"] = resourceList
+	data["destinations"] = destinationList
 	c.JSON(http.StatusOK, Response{Status: true, Data: data})
 }
 
@@ -228,6 +282,7 @@ func (h *Handler) UpdateCredentialStatus(c *gin.Context) {
 		return
 	}
 	log.Printf("[credentials] status credential_id=%q status=%s by=%q reason=%q", req.CredentialID, cs.Status, updatedBy, cs.StatusReason)
+	h.recomputeWarnings(nil, "", req.CredentialID)
 
 	c.JSON(http.StatusOK, Response{Status: true, Data: gin.H{
 		"credentialID": req.CredentialID,
