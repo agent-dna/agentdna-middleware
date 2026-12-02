@@ -2837,9 +2837,16 @@ func agentStatus(score float64, totalInteractions int) string {
 
 // userInfoTimeout is how long GET /user-info may take, its database queries
 // and the admin server's status call together. A slow database answers 504
-// and an admin server that doesn't answer leaves the user shown as not
-// active, instead of either keeping the request pending.
+// instead of keeping the request pending.
 const userInfoTimeout = 7 * time.Second
+
+// adminStatusTimeout is how long GET /user-info waits for the admin server's
+// status of the user. When no answer comes in time, or the call fails, the
+// profile's user.status is statusNoDetail instead of true/false.
+const adminStatusTimeout = 5 * time.Second
+
+// statusNoDetail is user.status when the admin server gave no answer.
+const statusNoDetail = "No detail"
 
 // UserInfo is an org user's profile, addressed by email (?email=), which
 // every user has, even before their first DID. ?userID= (any one of their
@@ -2887,18 +2894,22 @@ func (h *Handler) UserInfo(c *gin.Context) {
 	}
 
 	// Revoked / whitelisted state lives on the admin server, keyed by the
-	// user's DID. It is asked while the queries below run. If it can't be
-	// reached in time the profile still renders, with the user shown as not
-	// active. A user with no DID yet was never registered there, so is not
-	// active either.
-	status := make(chan bool, 1)
+	// user's DID. It is asked while the queries below run. If it doesn't
+	// answer within adminStatusTimeout (or the call fails) the profile still
+	// renders, with status statusNoDetail. A user with no DID yet was never
+	// registered there, so is not active.
+	status := make(chan any, 1)
 	if user.UserDID == "" {
 		status <- false
 	} else {
 		go func() {
-			active, err := h.adminUserStatus(ctx, user.UserDID)
+			sctx, cancel := context.WithTimeout(ctx, adminStatusTimeout)
+			defer cancel()
+			active, err := h.adminUserStatus(sctx, user.UserDID)
 			if err != nil {
 				log.Printf("[UserInfo] admin user status user_id=%s err=%v", user.UserDID, err)
+				status <- statusNoDetail
+				return
 			}
 			status <- active
 		}()
@@ -2931,17 +2942,13 @@ func (h *Handler) AdminInfo(c *gin.Context) {
 }
 
 // writeAccountInfo renders an account's detail record plus its paginated
-// interactions, intents, threats, agents and apps. An empty orgID lists them
-// across every org. A non-nil status delivers the admin server's is_active for
-// the account, reported as user.status. The queries stop when ctx ends, and
-// the reply is then 504.
-func (h *Handler) writeAccountInfo(ctx context.Context, c *gin.Context, orgID, userID string, user *db.UserInfoRecord, status <-chan bool) {
+// intents, threats, agents and apps. An empty orgID lists them across every
+// org. A non-nil status delivers the account's user.status: the admin
+// server's is_active, or statusNoDetail when it gave no answer. The queries
+// stop when ctx ends, and the reply is then 504.
+func (h *Handler) writeAccountInfo(ctx context.Context, c *gin.Context, orgID, userID string, user *db.UserInfoRecord, status <-chan any) {
 	const pageSize = 10
 
-	interactionsPage := 1
-	if p, err := strconv.Atoi(c.Query("interactionsPage")); err == nil && p > 0 {
-		interactionsPage = p
-	}
 	intentsPage := 1
 	if p, err := strconv.Atoi(c.Query("intentsPage")); err == nil && p > 0 {
 		intentsPage = p
@@ -2961,34 +2968,8 @@ func (h *Handler) writeAccountInfo(ctx context.Context, c *gin.Context, orgID, u
 	// Credentials page like /agent-info's, so one client component pages both.
 	credentialsPage, credentialsPageSize := listPage(c, "credentialsPage", "credentialsPageSize")
 
-	// Interactions
-	totalInteractions, _ := h.db.CountInteractionsByUser(ctx, userID, orgID)
-	interactions, err := h.db.GetInteractionsByUser(ctx, userID, orgID, pageSize, (interactionsPage-1)*pageSize)
-	if err != nil {
-		accountInfoError(ctx, c, "interactions", err)
-		return
-	}
-	interactionList := make([]gin.H, 0, len(interactions))
-	for _, i := range interactions {
-		interactionList = append(interactionList, gin.H{
-			"interactionID": i.InteractionID,
-			"from":          i.From,
-			"fromName":      i.FromName,
-			"to":            i.To,
-			"toName":        i.ToName,
-			"type":          i.Type,
-			"threat":        i.Threat,
-			"threatID":      i.ThreatID,
-			"warnings":      h.warningsJSON(i.WarningCodes),
-			"intentID":      i.IntentID,
-			"message":       i.Message,
-			"signature":     i.Signature,
-			"time":          i.Time.UTC().Format("2006-01-02T15:04:05.000Z"),
-		})
-	}
-
 	// Intents — same scope and per-intent stats as /user-intents, so the
-	// interactions and threats below belong to exactly these intents.
+	// threats below belong to exactly these intents.
 	totalIntents, _ := h.db.CountIntentsByUser(ctx, userID, orgID)
 	intents, err := h.db.GetIntentsByUser(ctx, userID, orgID, db.IntentFilterAll, pageSize, (intentsPage-1)*pageSize)
 	if err != nil {
@@ -3120,7 +3101,7 @@ func (h *Handler) writeAccountInfo(ctx context.Context, c *gin.Context, orgID, u
 		"lastActive":          lastActive,
 		"isActive":            user.IsActive,
 		"accessAgentCount":    user.AccessAgentCount,
-		"totalInteractions":   totalInteractions,
+		"totalInteractions":   user.TotalInteractions, // GetUserDetail's count: no extra query
 		"totalThreats":        totalThreats,
 		"totalIntents":        totalIntents,
 		"totalAgentsDeployed": user.TotalAgentsOwned,
@@ -3139,13 +3120,6 @@ func (h *Handler) writeAccountInfo(ctx context.Context, c *gin.Context, orgID, u
 		Status: true,
 		Data: gin.H{
 			"user": userData,
-			"interactions": gin.H{
-				"list":       interactionList,
-				"total":      totalInteractions,
-				"page":       interactionsPage,
-				"pageSize":   pageSize,
-				"totalPages": (totalInteractions + pageSize - 1) / pageSize,
-			},
 			"intents": gin.H{
 				"list":       h.buildIntentList(intents),
 				"total":      totalIntents,
