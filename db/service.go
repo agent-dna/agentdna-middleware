@@ -4259,7 +4259,18 @@ type CredentialActor struct {
 // initiator_did is the user who started the intent the use belongs to. That
 // user counts among the credential's users even when they never presented it
 // themselves: the credential was used on their behalf.
-const credentialUsesCTE = `
+const credentialUsesCTE = credentialUsesHead + credentialUsesTail
+
+// credentialUsesScoped is credentialUsesCTE limited to what scope may see:
+// every use for an admin; for a user only the uses in intents they may see
+// (user_intent_ids), so evidence whose interaction has not landed is left out.
+// scope.AllOrg and scope.UserDID are bound to $allOrgArg and $userArg.
+func credentialUsesScoped(allOrgArg, userArg int) string {
+	return credentialUsesHead + fmt.Sprintf(`
+		  AND ($%d::bool OR NULLIF(i.intent_id, '') IN (SELECT user_intent_ids($%d)))`, allOrgArg, userArg) + credentialUsesTail
+}
+
+const credentialUsesHead = `
 	WITH uses AS (
 		SELECT e.credential_id, e.auth_method, e.identity_id, e.identity_name, e.source, e.request_id,
 		       COALESCE(e.destination, '') AS destination,
@@ -4272,7 +4283,9 @@ const credentialUsesCTE = `
 		FROM auth_evidence e
 		LEFT JOIN new_interactions i ON i.signature = e.request_id
 		LEFT JOIN new_intents ni ON ni.intent_id = NULLIF(i.intent_id, '')
-		WHERE COALESCE(e.credential_id, '') <> '' AND ($1::text = '' OR e.credential_id = $1::text)
+		WHERE COALESCE(e.credential_id, '') <> '' AND ($1::text = '' OR e.credential_id = $1::text)`
+
+const credentialUsesTail = `
 	), actors AS (
 		SELECT DISTINCT actor_did AS did,
 		       CASE WHEN EXISTS (SELECT 1 FROM new_agents a WHERE a.did = actor_did) THEN 'agent'
@@ -4312,29 +4325,35 @@ func scanCredentialSummary(s interface{ Scan(...any) error }) (*CredentialSummar
 	return c, err
 }
 
-// CountCredentials counts the credentials seen in auth evidence; with status
-// not empty, only those with that status.
-func (d *DB) CountCredentials(status string) (int, error) {
+// CountCredentials counts the credentials seen in auth evidence that scope
+// may see (see credentialUsesScoped); with status not empty, only those with
+// that status.
+func (d *DB) CountCredentials(status string, scope Scope) (int, error) {
 	var total int
 	err := d.conn.QueryRow(`
 		SELECT COUNT(*)
-		FROM (SELECT DISTINCT credential_id FROM auth_evidence WHERE COALESCE(credential_id, '') <> '') e
+		FROM (SELECT DISTINCT e.credential_id FROM auth_evidence e
+		      WHERE COALESCE(e.credential_id, '') <> ''
+		        AND ($2::bool OR EXISTS (
+		            SELECT 1 FROM new_interactions i
+		            WHERE i.signature = e.request_id
+		              AND NULLIF(i.intent_id, '') IN (SELECT user_intent_ids($3))))) e
 		LEFT JOIN credentials cs ON cs.credential_id = e.credential_id
 		WHERE $1::text = '' OR COALESCE(cs.status, 'active') = $1::text`,
-		status,
+		status, scope.AllOrg, scope.UserDID,
 	).Scan(&total)
 	return total, err
 }
 
-// ListCredentials returns a page of the credentials seen in auth evidence,
-// most recently used first; with status not empty, only those with that
-// status.
-func (d *DB) ListCredentials(status string, limit, offset int) ([]*CredentialSummary, error) {
-	rows, err := d.conn.Query(credentialUsesCTE+credentialSummarySelect+`
+// ListCredentials returns a page of the credentials seen in auth evidence
+// that scope may see, most recently used first; with status not empty, only
+// those with that status. For a user, the counts cover only their uses.
+func (d *DB) ListCredentials(status string, scope Scope, limit, offset int) ([]*CredentialSummary, error) {
+	rows, err := d.conn.Query(credentialUsesScoped(5, 6)+credentialSummarySelect+`
 		HAVING $2::text = '' OR COALESCE(cs.status, 'active') = $2::text
 		ORDER BY MAX(u.used_at) DESC NULLS LAST, u.credential_id
 		LIMIT $3 OFFSET $4`,
-		"", status, limit, offset,
+		"", status, limit, offset, scope.AllOrg, scope.UserDID,
 	)
 	if err != nil {
 		return nil, err
@@ -4351,9 +4370,10 @@ func (d *DB) ListCredentials(status string, limit, offset int) ([]*CredentialSum
 	return out, rows.Err()
 }
 
-// GetCredential returns credential id, or nil when it was never observed.
-func (d *DB) GetCredential(id string) (*CredentialSummary, error) {
-	c, err := scanCredentialSummary(d.conn.QueryRow(credentialUsesCTE+credentialSummarySelect, id))
+// GetCredential returns credential id, or nil when it was never observed or
+// scope may not see it. For a user, the counts cover only their uses.
+func (d *DB) GetCredential(id string, scope Scope) (*CredentialSummary, error) {
+	c, err := scanCredentialSummary(d.conn.QueryRow(credentialUsesScoped(2, 3)+credentialSummarySelect, id, scope.AllOrg, scope.UserDID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -4364,9 +4384,10 @@ func (d *DB) GetCredential(id string) (*CredentialSummary, error) {
 }
 
 // GetCredentialIntents returns a page of the intents credential id was used
-// in, most recently used first. The total is GetCredential's IntentCount.
-func (d *DB) GetCredentialIntents(id string, limit, offset int) ([]*CredentialIntent, error) {
-	rows, err := d.conn.Query(credentialUsesCTE+`
+// in that scope may see, most recently used first. The total is
+// GetCredential's IntentCount for the same scope.
+func (d *DB) GetCredentialIntents(id string, scope Scope, limit, offset int) ([]*CredentialIntent, error) {
+	rows, err := d.conn.Query(credentialUsesScoped(4, 5)+`
 		SELECT u.intent_id, COALESCE(ni.initiator_did, ''), COALESCE(ni.initiator_name, ''),
 		       COALESCE(ni.status, ''), COALESCE(ni.review_status, 'Unreviewed'),
 		       COALESCE(ni.threat_detected, 0) = 1, ni.started_at,
@@ -4378,7 +4399,7 @@ func (d *DB) GetCredentialIntents(id string, limit, offset int) ([]*CredentialIn
 		         ni.threat_detected, ni.started_at
 		ORDER BY MAX(u.used_at) DESC NULLS LAST, u.intent_id
 		LIMIT $2 OFFSET $3`,
-		id, limit, offset,
+		id, limit, offset, scope.AllOrg, scope.UserDID,
 	)
 	if err != nil {
 		return nil, err
@@ -4400,9 +4421,9 @@ func (d *DB) GetCredentialIntents(id string, limit, offset int) ([]*CredentialIn
 // credential id, plus the initiator of every intent it was used in (as a
 // user), most recently first. Name is the latest non-empty name the actor was
 // recorded under. A DID that is both an initiator and a presenting actor is
-// listed once, as a user.
-func (d *DB) GetCredentialActors(id string) ([]*CredentialActor, error) {
-	rows, err := d.conn.Query(credentialUsesCTE+`, involved AS (
+// listed once, as a user. Only uses in scope count.
+func (d *DB) GetCredentialActors(id string, scope Scope) ([]*CredentialActor, error) {
+	rows, err := d.conn.Query(credentialUsesScoped(2, 3)+`, involved AS (
 			SELECT u.actor_did AS did, a.type, u.actor_name AS name, u.request_id, u.intent_id, u.used_at
 			FROM uses u
 			JOIN actors a ON a.did = u.actor_did
@@ -4419,7 +4440,7 @@ func (d *DB) GetCredentialActors(id string) ([]*CredentialActor, error) {
 		FROM involved v
 		GROUP BY v.did
 		ORDER BY MAX(v.used_at) DESC NULLS LAST, v.did`,
-		id,
+		id, scope.AllOrg, scope.UserDID,
 	)
 	if err != nil {
 		return nil, err
@@ -4451,7 +4472,8 @@ type CredentialResource struct {
 // GetCredentialResources returns every resource credential id was used
 // against, most-used first. Only accesses whose interaction has landed are
 // here (see RecordResourceAccess); GetCredentialDestinations has the rest.
-func (d *DB) GetCredentialResources(id string) ([]*CredentialResource, error) {
+// Only accesses in intents scope may see count.
+func (d *DB) GetCredentialResources(id string, scope Scope) ([]*CredentialResource, error) {
 	rows, err := d.conn.Query(`
 		SELECT g.resource_id, g.resource_name, g.trust_status,
 		       COUNT(DISTINCT g.intent_id) AS intent_count,
@@ -4459,9 +4481,10 @@ func (d *DB) GetCredentialResources(id string) ([]*CredentialResource, error) {
 		       MIN(g.first_seen), MAX(g.first_seen)
 		FROM resource_access_groups g
 		WHERE g.credential_id = $1
+		  AND ($2::bool OR g.intent_id IN (SELECT user_intent_ids($3)))
 		GROUP BY g.resource_id, g.resource_name, g.trust_status
 		ORDER BY intent_count DESC, g.resource_id`,
-		id,
+		id, scope.AllOrg, scope.UserDID,
 	)
 	if err != nil {
 		return nil, err
@@ -4493,10 +4516,11 @@ type CredentialDestination struct {
 }
 
 // GetCredentialDestinations returns every resource credential id was sent
-// to, most recently used first. Read straight from auth_evidence, so it
-// includes requests whose interaction has not landed yet (IntentCount 0).
-func (d *DB) GetCredentialDestinations(id string) ([]*CredentialDestination, error) {
-	rows, err := d.conn.Query(credentialUsesCTE+`
+// to, most recently used first. Read straight from auth_evidence, so for an
+// admin it includes requests whose interaction has not landed yet
+// (IntentCount 0); a user only sees uses in intents they may see.
+func (d *DB) GetCredentialDestinations(id string, scope Scope) ([]*CredentialDestination, error) {
+	rows, err := d.conn.Query(credentialUsesScoped(2, 3)+`
 		SELECT r.resource_id, r.resource_name, r.trust_status, ARRAY_AGG(DISTINCT u.destination),
 		       COUNT(DISTINCT u.request_id), COUNT(DISTINCT u.intent_id), MAX(u.used_at)
 		FROM uses u
@@ -4504,7 +4528,7 @@ func (d *DB) GetCredentialDestinations(id string) ([]*CredentialDestination, err
 		WHERE u.source = 'server_out' AND u.destination <> '' AND r.resource_id <> ''
 		GROUP BY r.resource_id, r.resource_name, r.trust_status
 		ORDER BY MAX(u.used_at) DESC NULLS LAST, r.resource_id`,
-		id,
+		id, scope.AllOrg, scope.UserDID,
 	)
 	if err != nil {
 		return nil, err

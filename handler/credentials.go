@@ -77,8 +77,10 @@ func credentialStatusJSON(cs *db.CredentialStatus) gin.H {
 }
 
 // CredentialsList handles GET /dashboard/v1/credentials-list?page=&pageSize=
-// &status=: every credential seen in auth evidence, most recently used first.
-// status (active, flagged, compromised) is optional and narrows the list.
+// &status=: the credentials seen in auth evidence, most recently used first.
+// An admin gets every one; a user only those used in intents they may see
+// (the intent-info rule), with counts over those uses only. status (active,
+// flagged, compromised) is optional and narrows the list.
 func (h *Handler) CredentialsList(c *gin.Context) {
 	status := c.Query("status")
 	if status != "" && !db.ValidCredentialStatuses[status] {
@@ -86,13 +88,14 @@ func (h *Handler) CredentialsList(c *gin.Context) {
 		return
 	}
 	page, pageSize := listPage(c, "page", "pageSize")
+	scope := callerScope(c)
 
-	total, err := h.db.CountCredentials(status)
+	total, err := h.db.CountCredentials(status, scope)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to count credentials: %v", err)})
 		return
 	}
-	credentials, err := h.db.ListCredentials(status, pageSize, (page-1)*pageSize)
+	credentials, err := h.db.ListCredentials(status, scope, pageSize, (page-1)*pageSize)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to fetch credentials: %v", err)})
 		return
@@ -112,40 +115,45 @@ func (h *Handler) CredentialsList(c *gin.Context) {
 // used in, every user, agent and tool that presented it (users also include
 // each intent's initiator), the resources (apps) it was used against, and the
 // raw destinations it was sent to.
+//
+// An admin sees every credential. A user sees one only when it was used in an
+// intent they may see (the same rule as /credentials-list), and every section
+// then covers only those intents; any other credential is 403.
 func (h *Handler) CredentialInfo(c *gin.Context) {
 	credentialID := c.Query("credentialID")
 	if credentialID == "" {
 		c.JSON(http.StatusBadRequest, Response{Status: false, Message: "credentialID is required"})
 		return
 	}
+	scope := callerScope(c)
 
-	credential, err := h.db.GetCredential(credentialID)
+	credential, err := h.db.GetCredential(credentialID, scope)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to fetch credential: %v", err)})
 		return
 	}
 	if credential == nil {
-		c.JSON(http.StatusNotFound, Response{Status: false, Message: "credential not found"})
+		h.credentialNotVisible(c, credentialID, scope)
 		return
 	}
 
 	intentsPage, intentsPageSize := listPage(c, "intentsPage", "intentsPageSize")
-	intents, err := h.db.GetCredentialIntents(credentialID, intentsPageSize, (intentsPage-1)*intentsPageSize)
+	intents, err := h.db.GetCredentialIntents(credentialID, scope, intentsPageSize, (intentsPage-1)*intentsPageSize)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to fetch credential intents: %v", err)})
 		return
 	}
-	actors, err := h.db.GetCredentialActors(credentialID)
+	actors, err := h.db.GetCredentialActors(credentialID, scope)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to fetch credential users: %v", err)})
 		return
 	}
-	resources, err := h.db.GetCredentialResources(credentialID)
+	resources, err := h.db.GetCredentialResources(credentialID, scope)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to fetch credential resources: %v", err)})
 		return
 	}
-	destinations, err := h.db.GetCredentialDestinations(credentialID)
+	destinations, err := h.db.GetCredentialDestinations(credentialID, scope)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to fetch credential destinations: %v", err)})
 		return
@@ -226,6 +234,25 @@ func (h *Handler) CredentialInfo(c *gin.Context) {
 	data["resources"] = resourceList
 	data["destinations"] = destinationList
 	c.JSON(http.StatusOK, Response{Status: true, Data: data})
+}
+
+// credentialNotVisible answers for a credential GetCredential found nothing
+// for: 404 when it was never observed (or the caller is an admin, who sees
+// every observed one), 403 when it exists but the user may not see it.
+func (h *Handler) credentialNotVisible(c *gin.Context, credentialID string, scope db.Scope) {
+	if !scope.AllOrg {
+		observed, err := h.db.CredentialObserved(credentialID)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to look up credential: %v", err)})
+			return
+		}
+		if observed {
+			log.Printf("[authz] credential-info credential_id=%q user=%q blocked: not in any intent they may see", credentialID, scope.UserDID)
+			c.JSON(http.StatusForbidden, Response{Status: false, Message: "not authorized"})
+			return
+		}
+	}
+	c.JSON(http.StatusNotFound, Response{Status: false, Message: "credential not found"})
 }
 
 const maxCredentialStatusReason = 1000

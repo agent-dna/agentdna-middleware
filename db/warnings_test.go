@@ -197,7 +197,7 @@ func TestRecomputeWarnings(t *testing.T) {
 
 	// The credential destination list groups by resource the same way:
 	// both spellings of a/x are one resource, c is the second.
-	dests, err := d.GetCredentialDestinations("wtest-c1")
+	dests, err := d.GetCredentialDestinations("wtest-c1", Scope{AllOrg: true})
 	if err != nil {
 		t.Fatal(err)
 	}
