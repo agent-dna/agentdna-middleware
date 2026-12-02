@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -206,7 +207,7 @@ type obsContext struct {
 }
 
 // loadObsContext fetches hops for the org (for a non-admin, only the intents
-// callerDID may see), classifies each by registry lookup, drops
+// any of their DIDs may see), classifies each by registry lookup, drops
 // anything that doesn't pass the status filter or classify as
 // user_agent/agent_app, and resolves the intent-initiator map needed to
 // attribute agent->app hops back to a user.
@@ -215,7 +216,14 @@ func (h *Handler) loadObsContext(c *gin.Context, isAdmin bool, callerDID string)
 	rangeLabel, since := obsParseRange(c)
 	status := obsParseStatus(c)
 
-	hops, err := h.db.GetObservabilityHops(orgID, since, isAdmin, callerDID)
+	var scope []string
+	if !isAdmin {
+		var err error
+		if scope, err = h.obsOwnDIDs(c, callerDID); err != nil {
+			return nil, fmt.Errorf("fetch caller DIDs: %w", err)
+		}
+	}
+	hops, err := h.db.GetObservabilityHops(orgID, since, isAdmin, scope)
 	if err != nil {
 		return nil, fmt.Errorf("fetch hops: %w", err)
 	}
@@ -467,6 +475,124 @@ func (h *Handler) userDIDSet(did string) (map[string]bool, error) {
 		set[d] = true
 	}
 	return set, nil
+}
+
+// obsOwnDIDs is what a non-admin's observability data is scoped to: their
+// session DID plus, when it isn't one of them (e.g. a placeholder), a DID of
+// their own account, so every DID they hold is covered. Only the account
+// stored under their exact email counts: see obsEmailFilter.
+func (h *Handler) obsOwnDIDs(c *gin.Context, callerDID string) ([]string, error) {
+	scope := []string{callerDID}
+	own, err := h.db.GetOrgUserDIDsByEmail(c.GetString(CtxOrgID), c.GetString(CtxEmail), false)
+	if err != nil || own == nil || slices.Contains(own.DIDs, callerDID) {
+		return scope, err
+	}
+	return append(scope, own.Seeds...), nil
+}
+
+// obsUserFilter is the person an observability request is narrowed to.
+type obsUserFilter struct {
+	// byEmail: chosen by ?email=, covering every DID registered under it in
+	// the org. Otherwise by ?userDID=, covering that DID and its user's other
+	// DIDs, with every response exactly as before ?email= existed.
+	byEmail bool
+	email   string          // byEmail: as stored
+	userDID string          // the ?userDID= value; byEmail: set by pickUserDID
+	didList []string        // byEmail: every DID the email resolved to
+	dids    map[string]bool // the DIDs whose intents are the person's
+}
+
+// obsReadUserFilter reads ?email= or ?userDID=; email wins when both are
+// sent. It returns nil, true when neither is. Otherwise it writes any error
+// itself and returns ok=false: 403 when a non-admin names someone else, 404
+// "user not found" for an email with no DIDs in the org or, with mustExist,
+// a userDID no user holds.
+func (h *Handler) obsReadUserFilter(c *gin.Context, orgID string, isAdmin bool, callerDID string, mustExist bool) (*obsUserFilter, bool) {
+	if email := strings.TrimSpace(c.Query("email")); email != "" {
+		return h.obsEmailFilter(c, orgID, isAdmin, email)
+	}
+	userDID := c.Query("userDID")
+	if userDID == "" {
+		return nil, true
+	}
+	if !isAdmin && !h.db.SameUserDID(userDID, callerDID) {
+		c.JSON(http.StatusForbidden, Response{Status: false, Message: "forbidden"})
+		return nil, false
+	}
+	if mustExist {
+		exists, err := h.db.OrgUserExists(orgID, userDID)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to look up user: %v", err)})
+			return nil, false
+		}
+		if !exists {
+			c.JSON(http.StatusNotFound, Response{Status: false, Message: "user not found"})
+			return nil, false
+		}
+	}
+	dids, err := h.userDIDSet(userDID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to look up user DIDs: %v", err)})
+		return nil, false
+	}
+	return &obsUserFilter{userDID: userDID, dids: dids}, true
+}
+
+// obsEmailFilter resolves ?email=. Admins may name anyone in the org, matched
+// without regard to case. A non-admin may name only themselves (in any case)
+// and gets only their own account's DIDs: registration neither verifies an
+// email nor folds its case, so an account stored as the same address in
+// other letters may be someone else.
+func (h *Handler) obsEmailFilter(c *gin.Context, orgID string, isAdmin bool, email string) (*obsUserFilter, bool) {
+	ignoreCase := true
+	if !isAdmin {
+		own := c.GetString(CtxEmail)
+		if !strings.EqualFold(email, strings.TrimSpace(own)) {
+			c.JSON(http.StatusForbidden, Response{Status: false, Message: "forbidden"})
+			return nil, false
+		}
+		email, ignoreCase = own, false
+	}
+	u, err := h.db.GetOrgUserDIDsByEmail(orgID, email, ignoreCase)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to look up user: %v", err)})
+		return nil, false
+	}
+	if u == nil {
+		c.JSON(http.StatusNotFound, Response{Status: false, Message: "user not found"})
+		return nil, false
+	}
+	f := &obsUserFilter{byEmail: true, email: u.Email, didList: u.DIDs, dids: map[string]bool{}}
+	for _, did := range u.DIDs {
+		f.dids[did] = true
+	}
+	return f, true
+}
+
+// pickUserDID sets an email filter's userDID to its most recently active DID:
+// the one with the newest user->agent hop in range, which is how
+// /observability-users dates a user. With none in range it is the last DID
+// resolved, the newest registered.
+func (f *obsUserFilter) pickUserDID(octx *obsContext) {
+	if !f.byEmail {
+		return
+	}
+	f.userDID = f.didList[len(f.didList)-1]
+	var latest time.Time
+	for _, hop := range octx.userAgentHops {
+		if f.dids[hop.From] && hop.Time.After(latest) {
+			latest, f.userDID = hop.Time, hop.From
+		}
+	}
+}
+
+// addEmailFields adds email and userDIDs to an email-filtered response.
+func (f *obsUserFilter) addEmailFields(data gin.H) gin.H {
+	if f.byEmail {
+		data["email"] = f.email
+		data["userDIDs"] = f.didList
+	}
+	return data
 }
 
 // obsUserIntents returns the distinct intent IDs initiated by any of the
@@ -761,22 +887,12 @@ func (h *Handler) ObservabilityUserFlow(c *gin.Context) {
 	if !ok {
 		return
 	}
-	userDID := c.Query("userDID")
-	if userDID == "" {
-		c.JSON(http.StatusBadRequest, Response{Status: false, Message: "userDID is required"})
+	f, ok := h.obsReadUserFilter(c, orgID, isAdmin, callerDID, true)
+	if !ok {
 		return
 	}
-	if !isAdmin && !h.db.SameUserDID(userDID, callerDID) {
-		c.JSON(http.StatusForbidden, Response{Status: false, Message: "forbidden"})
-		return
-	}
-	exists, err := h.db.OrgUserExists(orgID, userDID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to look up user: %v", err)})
-		return
-	}
-	if !exists {
-		c.JSON(http.StatusNotFound, Response{Status: false, Message: "user not found"})
+	if f == nil {
+		c.JSON(http.StatusBadRequest, Response{Status: false, Message: "email or userDID is required"})
 		return
 	}
 
@@ -785,17 +901,21 @@ func (h *Handler) ObservabilityUserFlow(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to load observability data: %v", err)})
 		return
 	}
-	userDIDs, err := h.userDIDSet(userDID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to look up user DIDs: %v", err)})
-		return
-	}
+	f.pickUserDID(octx)
+	userDIDs := f.dids
 
 	var userAgentForUser []*db.ObsHop
 	for _, hop := range octx.userAgentHops {
-		if userDIDs[hop.From] {
-			userAgentForUser = append(userAgentForUser, hop)
+		if !userDIDs[hop.From] {
+			continue
 		}
+		if f.byEmail && hop.From != f.userDID {
+			// By email: one edge per agent across all the DIDs, from userDID.
+			merged := *hop
+			merged.From = f.userDID
+			hop = &merged
+		}
+		userAgentForUser = append(userAgentForUser, hop)
 	}
 	var agentAppForUser []*db.ObsHop
 	for _, hop := range octx.agentAppHops {
@@ -846,12 +966,12 @@ func (h *Handler) ObservabilityUserFlow(c *gin.Context) {
 		})
 	}
 
-	c.JSON(http.StatusOK, Response{Status: true, Data: gin.H{
-		"userDID":        userDID,
+	c.JSON(http.StatusOK, Response{Status: true, Data: f.addEmailFields(gin.H{
+		"userDID":        f.userDID,
 		"agentEdges":     buildGateEdges(userAgentForUser, false),
 		"agentAppEdges":  buildGateEdges(agentAppForUser, true),
 		"involvedAgents": involvedAgents,
-	}})
+	})})
 }
 
 // ---- 4b. GET /dashboard/v1/observability-agent-flow ----------------------
@@ -861,24 +981,19 @@ func (h *Handler) ObservabilityAgentFlow(c *gin.Context) {
 	if !ok {
 		return
 	}
-	userDID := c.Query("userDID")
 	agentDID := c.Query("agentDID")
 	peerDID := c.Query("peerDID")
-	if userDID == "" || agentDID == "" {
-		c.JSON(http.StatusBadRequest, Response{Status: false, Message: "userDID and agentDID are required"})
+	const required = "email or userDID, and agentDID, are required"
+	if agentDID == "" {
+		c.JSON(http.StatusBadRequest, Response{Status: false, Message: required})
 		return
 	}
-	if !isAdmin && !h.db.SameUserDID(userDID, callerDID) {
-		c.JSON(http.StatusForbidden, Response{Status: false, Message: "forbidden"})
+	f, ok := h.obsReadUserFilter(c, orgID, isAdmin, callerDID, true)
+	if !ok {
 		return
 	}
-	exists, err := h.db.OrgUserExists(orgID, userDID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to look up user: %v", err)})
-		return
-	}
-	if !exists {
-		c.JSON(http.StatusNotFound, Response{Status: false, Message: "user not found"})
+	if f == nil {
+		c.JSON(http.StatusBadRequest, Response{Status: false, Message: required})
 		return
 	}
 
@@ -904,14 +1019,10 @@ func (h *Handler) ObservabilityAgentFlow(c *gin.Context) {
 	participants := obsIntentParticipants(octx.userAgentHops, octx.agentAppHops, octx.agentAgentHops)
 	intentApps := obsIntentApps(octx.agentAppHops)
 
-	// U's intents where A took part.
+	// U's intents (started by any of U's DIDs) where A took part.
+	f.pickUserDID(octx)
 	var aIntents []string
-	userDIDs, err := h.userDIDSet(userDID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to look up user DIDs: %v", err)})
-		return
-	}
-	for _, intentID := range obsUserIntents(octx, userDIDs, participants) {
+	for _, intentID := range obsUserIntents(octx, f.dids, participants) {
 		if participants[intentID][agentDID] {
 			aIntents = append(aIntents, intentID)
 		}
@@ -1067,13 +1178,13 @@ func (h *Handler) ObservabilityAgentFlow(c *gin.Context) {
 	if peerDID != "" {
 		peerDIDOut = peerDID
 	}
-	c.JSON(http.StatusOK, Response{Status: true, Data: gin.H{
-		"userDID":  userDID,
+	c.JSON(http.StatusOK, Response{Status: true, Data: f.addEmailFields(gin.H{
+		"userDID":  f.userDID,
 		"agentDID": agentDID,
 		"peerDID":  peerDIDOut,
 		"peers":    peersOut,
 		"apps":     appsOut,
-	}})
+	})})
 }
 
 // ---- 4c. GET /dashboard/v1/observability-app-flow ------------------------
@@ -1304,16 +1415,20 @@ func (h *Handler) ObservabilityIntents(c *gin.Context) {
 	if !ok {
 		return
 	}
-	userDID := c.Query("userDID")
 	agentDID := c.Query("agentDID")
 	peerDID := c.Query("peerDID")
 	appDID := c.Query("appDID")
-	if userDID == "" || agentDID == "" {
-		c.JSON(http.StatusBadRequest, Response{Status: false, Message: "userDID and agentDID are required"})
+	const required = "email or userDID, and agentDID, are required"
+	if agentDID == "" {
+		c.JSON(http.StatusBadRequest, Response{Status: false, Message: required})
 		return
 	}
-	if !isAdmin && !h.db.SameUserDID(userDID, callerDID) {
-		c.JSON(http.StatusForbidden, Response{Status: false, Message: "forbidden"})
+	f, ok := h.obsReadUserFilter(c, orgID, isAdmin, callerDID, false)
+	if !ok {
+		return
+	}
+	if f == nil {
+		c.JSON(http.StatusBadRequest, Response{Status: false, Message: required})
 		return
 	}
 
@@ -1329,16 +1444,12 @@ func (h *Handler) ObservabilityIntents(c *gin.Context) {
 	participants := obsIntentParticipants(octx.userAgentHops, octx.agentAppHops, octx.agentAgentHops)
 	intentApps := obsIntentApps(octx.agentAppHops)
 
-	// Qualifying intents: userDID's own intents where agentDID took part (any
-	// hop kind — agentDID need not be someone the user messaged directly),
-	// and, if given, where peerDID also took part.
+	// Qualifying intents: the user's own intents (started by any of their
+	// DIDs) where agentDID took part (any hop kind — agentDID need not be
+	// someone the user messaged directly), and, if given, where peerDID also
+	// took part.
 	var intentIDs []string
-	userDIDs, err := h.userDIDSet(userDID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to look up user DIDs: %v", err)})
-		return
-	}
-	for _, intentID := range obsUserIntents(octx, userDIDs, participants) {
+	for _, intentID := range obsUserIntents(octx, f.dids, participants) {
 		if !participants[intentID][agentDID] {
 			continue
 		}
@@ -1469,13 +1580,13 @@ func (h *Handler) ObservabilityIntents(c *gin.Context) {
 		})
 	}
 
-	c.JSON(http.StatusOK, Response{Status: true, Data: gin.H{
+	c.JSON(http.StatusOK, Response{Status: true, Data: f.addEmailFields(gin.H{
 		"intentsList": list,
 		"total":       total,
 		"page":        page,
 		"pageSize":    pageSize,
 		"totalPages":  (total + pageSize - 1) / pageSize,
-	}})
+	})})
 }
 
 // ---- 6. GET /dashboard/v1/observability-paths ---------------------------
@@ -1564,24 +1675,16 @@ func (h *Handler) ObservabilityPaths(c *gin.Context) {
 	if !ok {
 		return
 	}
-	fUser := c.Query("userDID")
 	fAgent := c.Query("agentDID")
 	fPeer := c.Query("peerDID")
 	fApp := c.Query("appDID")
 	fIntent := c.Query("intentID")
 
-	if !isAdmin && fUser != "" && !h.db.SameUserDID(fUser, callerDID) {
-		c.JSON(http.StatusForbidden, Response{Status: false, Message: "forbidden"})
+	// The email/userDID filter matches intents started from any of the
+	// person's DIDs. Each row keeps the DID that actually started it.
+	fUser, ok := h.obsReadUserFilter(c, orgID, isAdmin, callerDID, false)
+	if !ok {
 		return
-	}
-	// The userDID filter matches intents started from any of that user's DIDs.
-	var fUserDIDs map[string]bool
-	if fUser != "" {
-		var err error
-		if fUserDIDs, err = h.userDIDSet(fUser); err != nil {
-			c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to look up user DIDs: %v", err)})
-			return
-		}
 	}
 
 	octx, err := h.loadObsContext(c, isAdmin, callerDID)
@@ -1600,7 +1703,7 @@ func (h *Handler) ObservabilityPaths(c *gin.Context) {
 	uaGroups := map[uaKey][]*db.ObsHop{}
 	for _, hop := range octx.userAgentHops {
 		uid := octx.intentInitiator[hop.IntentID]
-		if fUser != "" && !fUserDIDs[uid] {
+		if fUser != nil && !fUser.dids[uid] {
 			continue
 		}
 		key := uaKey{hop.IntentID, hop.To}
@@ -1615,7 +1718,7 @@ func (h *Handler) ObservabilityPaths(c *gin.Context) {
 	aaGroups := map[aaKey][]*db.ObsHop{}
 	for _, hop := range octx.agentAppHops {
 		uid := octx.intentInitiator[hop.IntentID]
-		if fUser != "" && !fUserDIDs[uid] {
+		if fUser != nil && !fUser.dids[uid] {
 			continue
 		}
 		key := aaKey{hop.IntentID, hop.To}
@@ -1660,13 +1763,14 @@ func (h *Handler) ObservabilityPaths(c *gin.Context) {
 		}
 	}
 
-	// Both userDID and agentDID picked -> one row per (user,agent,app,intent).
+	// Both a user (email or userDID) and agentDID picked -> one row per
+	// (user,agent,app,intent).
 	// Otherwise -> one row per (user,agent,app), summed across intents.
 	// Per-intent grain also applies whenever agentDID is set together with
 	// either peerDID or appDID — an app-first selection (appDID+agentDID, no
 	// user picked yet) needs intent-level rows just as much as a user-first
 	// one does, otherwise it collapses to coarse rows with no user to key on.
-	collapse := !(fUser != "" && fAgent != "") && !(fAgent != "" && fPeer != "") && !(fAgent != "" && fApp != "")
+	collapse := !(fUser != nil && fAgent != "") && !(fAgent != "" && fPeer != "") && !(fAgent != "" && fApp != "")
 
 	type rowKey struct{ userDID, agentDID, peerDID, appDID, intentID string }
 	type rowAgg struct {
@@ -1710,6 +1814,7 @@ func (h *Handler) ObservabilityPaths(c *gin.Context) {
 	type outRow struct {
 		key               rowKey
 		userName          string
+		userEmail         string
 		agentName         string
 		appName           string
 		hasApp            bool
@@ -1726,9 +1831,9 @@ func (h *Handler) ObservabilityPaths(c *gin.Context) {
 	outRows := make([]outRow, 0, len(rowOrder))
 	for _, key := range rowOrder {
 		r := rows[key]
-		userName, agentName, appName := "", "", ""
+		userName, userEmail, agentName, appName := "", "", "", ""
 		if info := octx.users[key.userDID]; info != nil {
-			userName = info.Name
+			userName, userEmail = info.Name, info.Email
 		}
 		if info := octx.agents[key.agentDID]; info != nil {
 			agentName = info.Name
@@ -1783,7 +1888,7 @@ func (h *Handler) ObservabilityPaths(c *gin.Context) {
 		}
 
 		outRows = append(outRows, outRow{
-			key: key, userName: userName, agentName: agentName, appName: appName, hasApp: hasApp,
+			key: key, userName: userName, userEmail: userEmail, agentName: agentName, appName: appName, hasApp: hasApp,
 			intentTitle: intentTitle, hasIntent: hasIntent,
 			gate1Result: gate1Result, gate1Count: len(r.userHops), gate2: g2,
 			interactionsCount: len(allHops), outcome: outcome, policy: obsWorstPolicy(allHops),
@@ -1837,8 +1942,12 @@ func (h *Handler) ObservabilityPaths(c *gin.Context) {
 			}
 			peerOut = gin.H{"did": r.key.peerDID, "name": peerName}
 		}
+		userOut := gin.H{"did": r.key.userDID, "name": r.userName}
+		if fUser != nil && fUser.byEmail {
+			userOut["email"] = r.userEmail
+		}
 		list = append(list, gin.H{
-			"user":              gin.H{"did": r.key.userDID, "name": r.userName},
+			"user":              userOut,
 			"agent":             gin.H{"did": r.key.agentDID, "name": r.agentName},
 			"peer":              peerOut,
 			"app":               appOut,

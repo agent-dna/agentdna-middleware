@@ -1,6 +1,7 @@
 package db
 
 import (
+	"strings"
 	"time"
 
 	"github.com/lib/pq"
@@ -23,9 +24,10 @@ type ObsHop struct {
 
 // GetObservabilityHops returns every interaction for the org within the given
 // time window. Unless allIntents (the admin view), results are restricted to
-// the intents userDID may see (user_intent_ids) — a user with no real DID
-// gets nothing, never the whole org.
-func (d *DB) GetObservabilityHops(orgID string, since time.Time, allIntents bool, userDID string) ([]*ObsHop, error) {
+// the intents any of scopeDIDs may see (user_intent_ids, which expands each
+// DID to its user's other DIDs) — with no real DID among them, nothing, never
+// the whole org.
+func (d *DB) GetObservabilityHops(orgID string, since time.Time, allIntents bool, scopeDIDs []string) ([]*ObsHop, error) {
 	query := `
 		SELECT ni.intent_id, ni.initiator_did, ni.interacted_to_did, ni.time, ni.threat,
 		       COALESCE(t.threat_code, 0), COALESCE(tc.title, '')
@@ -35,8 +37,9 @@ func (d *DB) GetObservabilityHops(orgID string, since time.Time, allIntents bool
 		WHERE ni.time >= $1`
 	args := []any{since}
 	if !allIntents {
-		query += ` AND ni.intent_id IN (SELECT user_intent_ids($2))`
-		args = append(args, userDID)
+		query += ` AND ni.intent_id IN (
+			SELECT s.intent_id FROM unnest($2::text[]) AS u(did), LATERAL user_intent_ids(u.did) AS s(intent_id))`
+		args = append(args, pq.Array(scopeDIDs))
 	}
 	query += ` ORDER BY ni.time ASC`
 
@@ -199,6 +202,61 @@ func (d *DB) GetObsIntentInfo(orgID string, intentIDs []string) (map[string]*Obs
 		out[intentID] = info
 	}
 	return out, nil
+}
+
+// ObsEmailUser is what an email resolves to among an org's users: the DIDs
+// /user-info lists as dids, for every user the email matched.
+type ObsEmailUser struct {
+	Email string   // as stored: the exact match if there is one, else the oldest user's
+	DIDs  []string // each DID once; users oldest first, each user's DIDs oldest first
+	Seeds []string // one DID per user; user_did_set expands it to the rest of theirs
+}
+
+// GetOrgUserDIDsByEmail resolves email to the users in orgID holding it and
+// their DIDs, or nil when none of them holds a DID. With ignoreCase it is
+// trimmed and matched without regard to case, so it can match more than one
+// user: emails are stored as registered, and registration doesn't fold case.
+// Otherwise it must equal the stored email exactly.
+func (d *DB) GetOrgUserDIDsByEmail(orgID, email string, ignoreCase bool) (*ObsEmailUser, error) {
+	match := `u.email = $2`
+	if ignoreCase {
+		email = strings.TrimSpace(email)
+		match = `lower(btrim(u.email)) = lower($2)`
+	}
+	rows, err := d.conn.Query(`
+		SELECT u.email, ud.dids
+		FROM new_org_users u
+		JOIN user_dids ud ON ud.email = u.email
+		WHERE u.organization_id = $1 AND `+match+` AND cardinality(ud.dids) > 0
+		ORDER BY u.created_at, u.email`,
+		orgID, email,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out *ObsEmailUser
+	seen := map[string]bool{}
+	for rows.Next() {
+		var stored string
+		var dids []string
+		if err := rows.Scan(&stored, pq.Array(&dids)); err != nil {
+			return nil, err
+		}
+		if out == nil {
+			out = &ObsEmailUser{Email: stored}
+		} else if stored == email {
+			out.Email = stored
+		}
+		out.Seeds = append(out.Seeds, dids[0])
+		for _, did := range dids {
+			if !seen[did] {
+				seen[did] = true
+				out.DIDs = append(out.DIDs, did)
+			}
+		}
+	}
+	return out, rows.Err()
 }
 
 // OrgUserExists checks whether the given DID belongs to a user in the org —
