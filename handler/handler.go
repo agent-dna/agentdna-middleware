@@ -132,6 +132,8 @@ func New(database *db.DB, backendURL *url.URL, session SessionConfig, orgID, adm
 	log.Printf("[threat-codes] loaded %d codes from error_code.json", len(codes))
 	h.credentialMaxAge = credentialMaxAgeFromEnv()
 	h.credentialRejectionLimit = credentialRejectionLimitFromEnv()
+	// Interactions stored before 5104 existed get it now (see backfillWeakAuthWarnings).
+	h.backfillWeakAuthWarnings()
 	// Capture blockchain transaction provenance from the upstream responses.
 	proxy.ModifyResponse = h.captureRubixResponse
 	proxy.ErrorHandler = h.proxyError

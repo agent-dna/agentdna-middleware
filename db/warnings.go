@@ -24,6 +24,7 @@ type WarningFact struct {
 
 	Destination string // raw, from a server_out row only; "" otherwise
 	TrustStatus string // of the resource Destination groups under (resource_for_url)
+	AuthMethod  string // as the observer reported it ("basic", "none", "api_key", ...); "" when not reported
 
 	CredentialID            string
 	CredentialStatus        string       // active (no row) | flagged | compromised
@@ -160,6 +161,7 @@ func (d *DB) RecomputeWarnings(signatures []string, resourceID, credentialID str
 		       -- server's own DID and client_out the local hop (127.0.0.1).
 		       CASE WHEN e.source = 'server_out' THEN COALESCE(e.destination, '') ELSE '' END,
 		       COALESCE(r.trust_status, ''),
+		       COALESCE(e.auth_method, ''),
 		       COALESCE(e.credential_id, ''), COALESCE(c.status, 'active'),
 		       COALESCE(cr.resource_count, 0), cr.first_use
 		FROM new_interactions ni
@@ -178,7 +180,7 @@ func (d *DB) RecomputeWarnings(signatures []string, resourceID, credentialID str
 	var order []string
 	for rows.Next() {
 		var f WarningFact
-		if err := rows.Scan(&f.InteractionID, &f.Time, &f.Destination, &f.TrustStatus,
+		if err := rows.Scan(&f.InteractionID, &f.Time, &f.Destination, &f.TrustStatus, &f.AuthMethod,
 			&f.CredentialID, &f.CredentialStatus, &f.CredentialResourceCount, &f.CredentialFirstUse); err != nil {
 			rows.Close()
 			return 0, err
@@ -222,6 +224,36 @@ func (d *DB) RecomputeWarnings(signatures []string, resourceID, credentialID str
 		return 0, err
 	}
 	return int(changed), nil
+}
+
+// SignaturesMissingAuthWarning returns the signatures of interactions whose
+// request called a destination (a server_out row) with one of methods,
+// compared lower-cased and trimmed, but which don't carry warning code yet:
+// interactions stored before that rule existed. Recomputing them adds it.
+func (d *DB) SignaturesMissingAuthWarning(methods []string, code int64) ([]string, error) {
+	rows, err := d.conn.Query(`
+		SELECT DISTINCT ni.signature
+		FROM new_interactions ni
+		JOIN auth_evidence e ON e.request_id = ni.signature
+		WHERE ni.signature <> ''
+		  AND e.source = 'server_out' AND COALESCE(e.destination, '') <> ''
+		  AND lower(btrim(COALESCE(e.auth_method, ''))) = ANY($1)
+		  AND NOT ($2::int = ANY(COALESCE(ni.warning_codes, '{}')))`,
+		pq.Array(methods), code,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var sigs []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return nil, err
+		}
+		sigs = append(sigs, s)
+	}
+	return sigs, rows.Err()
 }
 
 // AutoFlaggedBy is the updated_by a credential gets when FlagCredentialOnRejections

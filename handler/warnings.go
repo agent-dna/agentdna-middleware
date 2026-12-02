@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,7 +22,7 @@ const (
 	warnUntrustedDestination = 5101 // destination is Unreviewed or Flagged
 	warnTokenRejected        = 5102 // token_activity: not implemented yet
 	warnIdentitySwitched     = 5103 // token_activity: not implemented yet
-	warnWeakAuth             = 5104 // token_activity: not implemented yet
+	warnWeakAuth             = 5104 // a call to a destination with Basic auth or no auth
 	warnSharedKey            = 5105 // credential sent to more than one resource: DISABLED for now, see ComputeWarnings
 	warnPersonalToken        = 5106 // not implemented yet
 	warnBadCredential        = 5107 // credential is flagged or compromised
@@ -30,6 +31,17 @@ const (
 	warningCodeMin = 5100
 	warningCodeMax = 5199
 )
+
+// weakAuthMethods are the auth_method values that give 5104 on a call to a
+// destination, compared lower-cased and trimmed. Basic auth sends a reusable
+// password with every request, and "none" means no auth at all. An empty
+// auth_method was not reported, which is not the same as "none", so it does
+// not warn.
+var weakAuthMethods = []string{"basic", "none"}
+
+func isWeakAuth(method string) bool {
+	return slices.Contains(weakAuthMethods, strings.ToLower(strings.TrimSpace(method)))
+}
 
 // isTxnThreatCode reports whether an envelope's code marks a threat. 0 and
 // 1000 are success; 51xx are warnings the middleware computes itself, so an
@@ -50,7 +62,12 @@ func ComputeWarnings(facts []db.WarningFact, maxAge time.Duration) []int64 {
 		if f.Destination != "" && (f.TrustStatus == "Unreviewed" || f.TrustStatus == "Flagged") {
 			set[warnUntrustedDestination] = true
 		}
-		// 5102 / 5103 / 5104: from token_activity in auth evidence, later.
+		// Destination is only set on server_out rows, so the plumbing
+		// (client_out to 127.0.0.1, server_in at the tool) never counts here.
+		if f.Destination != "" && isWeakAuth(f.AuthMethod) {
+			set[warnWeakAuth] = true
+		}
+		// 5102 / 5103: from token_activity in auth evidence, later.
 		// 5106: no logic yet.
 		if f.CredentialID == "" {
 			continue
@@ -94,6 +111,23 @@ func (h *Handler) recomputeWarnings(signatures []string, resourceID, credentialI
 	if n > 0 {
 		log.Printf("[warnings] recompute signatures=%d resource=%q credential=%q: %d interaction(s) changed", len(signatures), resourceID, credentialID, n)
 	}
+}
+
+// backfillWeakAuthWarnings gives 5104 to interactions stored before the rule
+// existed: those whose request called a destination with a weak auth method
+// but which don't carry the code yet. Run at startup. Once they are
+// recomputed it finds nothing, so later startups do no work.
+func (h *Handler) backfillWeakAuthWarnings() {
+	sigs, err := h.db.SignaturesMissingAuthWarning(weakAuthMethods, warnWeakAuth)
+	if err != nil {
+		log.Printf("[warnings] 5104 backfill lookup FAILED: %v", err)
+		return
+	}
+	if len(sigs) == 0 {
+		return
+	}
+	log.Printf("[warnings] 5104 backfill: recomputing %d request(s) with Basic or no auth", len(sigs))
+	h.recomputeWarnings(sigs, "", "")
 }
 
 // ParseCredentialMaxAge reads DURATION_CREDENTIAL: a number of days ("90d")

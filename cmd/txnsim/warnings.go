@@ -37,6 +37,7 @@ func warningScenarios() []Scenario {
 		{"W10", "warnings", "dashboard API shows warnings on hops, intents, agents and credentials", scWarnDashboard},
 		{"W11", "warnings", "a later txn on the same intent: new hops get warnings, old hops keep theirs", scWarnGrowingIntent},
 		{"W12", "warnings", "evidence and intents racing in parallel all end with their warnings", scWarnRace},
+		{"W13", "warnings", "a call with Basic auth or no auth gives 5104; other or unreported methods don't", scWarnWeakAuth},
 	}
 }
 
@@ -419,6 +420,43 @@ func scWarnOldKey(t *T) {
 	t.wExpect("key with no observed time", nft3, map[pair][]int64{{A, tool}: nil})
 }
 
+func scWarnWeakAuth(t *T) {
+	A, tool := t.Actor("agent"), t.h.toolDID
+	host := t.wHost("api")
+	t.wBase(host, "Trusted")
+	call := func(dest string, method any) wEv {
+		c := wOut(dest, "")
+		c["auth_method"] = method
+		return c
+	}
+	trusted, unknown := "GET https://"+host+"/v1", "GET https://"+t.wHost("unknown")+"/v1"
+
+	for _, tc := range []struct {
+		name string
+		call wEv
+		want []int64
+	}{
+		{"basic", call(trusted, "basic"), []int64{5104}},
+		{"none", call(trusted, "none"), []int64{5104}},
+		{"spelling", call(trusted, " Basic "), []int64{5104}},
+		{"api-key", call(trusted, "api_key"), nil},
+		{"bearer", call(trusted, "bearer_jwt"), nil},
+		// Not reported is not "no auth".
+		{"unreported", call(trusted, nil), nil},
+		// Nothing was called.
+		{"no-destination", call("", "none"), nil},
+		// Both rules on one call.
+		{"untrusted-none", call(unknown, "none"), []int64{5101, 5104}},
+	} {
+		nft, _ := t.wRun(tc.name, A, true, tc.call)
+		t.wExpect(tc.name, nft, map[pair][]int64{{A, tool}: tc.want})
+	}
+
+	// Evidence arriving after the intent still adds it.
+	nft, _ := t.wRun("late", A, false, call(trusted, "basic"))
+	t.wExpect("late evidence", nft, map[pair][]int64{{A, tool}: {5104}})
+}
+
 func scWarnMessyEvidence(t *T) {
 	U, A, tool := t.h.user.DID, t.Actor("agent"), t.h.toolDID
 	host := t.wHost("api")
@@ -433,7 +471,8 @@ func scWarnMessyEvidence(t *T) {
 		{"source": "server_out", "destination": "https://" + host},
 		{"request_id": a.Sig, "destination": "https://" + host},
 		// Spellings of the Trusted host: case, www., default port, query,
-		// fragment, trailing slash, userinfo, bare host. None may warn.
+		// fragment, trailing slash, userinfo, bare host. None may give 5101.
+		// The userinfo one is sent with Basic auth, so that hop gets 5104.
 		{"request_id": a.Sig, "source": "server_out", "destination": "POST https://WWW." + strings.ToUpper(host) + ":443/v1/x/?q=1#frag", "identity_id": nil, "identity_name": nil},
 		{"request_id": a.Sig, "source": "server_out", "destination": "https://svc:hunter2@" + strings.ToUpper(host) + "/a", "auth_method": "basic"},
 		{"request_id": a.Sig, "source": "server_out", "destination": host},
@@ -454,7 +493,7 @@ func scWarnMessyEvidence(t *T) {
 	t.Equal("empty batch", t.wEvidence(), 0)
 
 	t.intent(nft, U, x, "", "ok")
-	t.wExpect("messy evidence", nft, map[pair][]int64{{U, A}: nil, {A, tool}: nil, {tool, U}: {5101}})
+	t.wExpect("messy evidence", nft, map[pair][]int64{{U, A}: nil, {A, tool}: {5104}, {tool, U}: {5101}})
 }
 
 func scWarnEnvelopeCodes(t *T) {

@@ -8,7 +8,7 @@
 // Every row it writes is marked: ids start with "seedw-", resource hosts end
 // in ".seedw.test". Nothing else in the database is touched.
 //
-// Covered: each rule (5101, 5105, 5107, 5108), several warnings on one
+// Covered: each rule (5101, 5104, 5105, 5107, 5108), several warnings on one
 // interaction and on one intent, a transaction threat next to a warning,
 // path-prefix trust, server_in/client_out rows that must not count, NULL and
 // empty evidence fields, odd destination spellings, evidence for requests
@@ -307,19 +307,21 @@ func buildSeed() ([]intent, []evidence) {
 
 // expected warning codes per interaction id; anything not listed expects none.
 // 5105 (shared key) is disabled for now, so intent 03 only keeps 5101 and
-// intent 05 has three of its four codes.
+// intent 05 has three of its four codes. 5104 is on every hop whose tool
+// called a destination with "basic" or "none" (not the empty-destination
+// "none" in 07).
 var expected = map[string][]int64{
-	"seedw-intent-02-untrusted-2":          {5101},
-	"seedw-intent-02-untrusted-5":          {5101},
+	"seedw-intent-02-untrusted-2":          {5101, 5104},
+	"seedw-intent-02-untrusted-5":          {5101, 5104},
 	"seedw-intent-03-shared-key-5":         {5101},
-	"seedw-intent-04-bad-creds-2":          {5107},
-	"seedw-intent-04-bad-creds-5":          {5101, 5107},
+	"seedw-intent-04-bad-creds-2":          {5104, 5107},
+	"seedw-intent-04-bad-creds-5":          {5101, 5104, 5107},
 	"seedw-intent-05-all-four-2":           {5101, 5107, 5108},
 	"seedw-intent-06-threat-and-warning-2": {5101},
-	"seedw-intent-07-messy-input-2":        {5101},
-	"seedw-intent-07-messy-input-3":        {5101},
-	"seedw-intent-09a-dup-signature-2":     {5101},
-	"seedw-intent-09b-dup-signature-2":     {5101},
+	"seedw-intent-07-messy-input-2":        {5101, 5104},
+	"seedw-intent-07-messy-input-3":        {5101, 5104},
+	"seedw-intent-09a-dup-signature-2":     {5101, 5104},
+	"seedw-intent-09b-dup-signature-2":     {5101, 5104},
 }
 
 func insertSeed(conn *sql.DB, intents []intent, ev []evidence) error {
