@@ -19,7 +19,7 @@ func allScenarios() []Scenario {
 		{"H05", "happy", "COCA threat (2001) is recorded and linked", scThreatCOCA},
 		{"H06", "happy", "CBAC guard threat takes its reason from the CBAC service", scThreatCBACReason},
 		{"H07", "happy", "OK codes are not threats; non-guard code 4001 is", scThreatCodes},
-		{"H08", "happy", "forks of one intent: branches a/b/c/d + exact replay", scForkLifecycle},
+		{"H08", "happy", "forks of one intent are stored as one list + exact replay", scForkLifecycle},
 		{"H09", "happy", "fan-in DAG (parallel agents converge)", scFanIn},
 
 		{"E01", "edge", "agent_nft validation and parentNFTId fallback", scAgentValidation},
@@ -276,14 +276,22 @@ func scSimpleIntent(t *T) {
 	t.Equal("threat_detected", in.Threat, false)
 	t.Equal("pending rows after confirmation", len(t.pending(nft)), 0)
 
-	for _, did := range []string{U, tool} {
-		ag, err := t.h.Agent(did)
-		t.Must(err, "read agent")
-		t.Check(ag == nil, "%s was wrongly registered as an agent", shortDID(did))
+	ag, err := t.h.Agent(U)
+	t.Must(err, "read agent")
+	t.Check(ag == nil, "%s was wrongly registered as an agent", shortDID(U))
+
+	// Only what the server sent on (server_out) registers it as a tool.
+	key := "keyhash-" + t.h.tag + "-" + t.key()
+	for _, s := range []struct {
+		source string
+		want   []string
+	}{{"server_in", nil}, {"server_out", []string{A}}} {
+		t.wEvidence(wEv{"request_id": a.Sig, "source": s.source, "destination": "https://" + t.wHost("tool") + "/x",
+			"auth_method": "api_key", "auth_status": "accepted", "res_info": map[string]any{"name": "GitHub (txnsim)", "key_hash": key}})
+		list, err := t.h.ToolAgents(key)
+		t.Must(err, "read tool agents_list")
+		t.Equal("tool agents_list after "+s.source+" evidence", list, s.want)
 	}
-	list, err := t.h.ToolAgents(tool)
-	t.Must(err, "read tool agents_list")
-	t.Check(contains(list, A), "tool agents_list %v doesn't include %s", list, shortDID(A))
 }
 
 func scDashboardVisibility(t *T) {
@@ -433,17 +441,16 @@ func scForkLifecycle(t *T) {
 	t.expectRows(n, map[string]pair{n + "-1": {U, A}, n + "-2": {A, B}, n + "-3": {B, X}, n + "-4": {X, U}})
 
 	t.intent(n, U, y, "", "ok")
-	t.expectRows(n, map[string]pair{n + "-1": {U, A}, n + "-2": {A, B},
-		n + "-3-a-1": {B, X}, n + "-3-a-2": {X, U}, n + "-3-b-1": {B, Y}, n + "-3-b-2": {Y, U}})
+	t.expectRows(n, map[string]pair{n + "-1": {U, A}, n + "-2": {A, B}, n + "-3": {B, X}, n + "-4": {X, U},
+		n + "-5": {B, Y}, n + "-6": {Y, U}})
 
 	t.intent(n, U, z, "", "ok")
 	t.intent(n, U, w, "", "ok")
-	final := map[string]pair{n + "-1": {U, A}, n + "-2": {A, B},
-		n + "-3-a-1": {B, X}, n + "-3-a-2": {X, U}, n + "-3-b-1": {B, Y}, n + "-3-b-2": {Y, U},
-		n + "-3-c-1": {B, Z}, n + "-3-c-2": {Z, U},
-		n + "-3-d-1": {B, Y}, n + "-3-d-2": {Y, W}, n + "-3-d-3": {W, U}}
+	final := map[string]pair{n + "-1": {U, A}, n + "-2": {A, B}, n + "-3": {B, X}, n + "-4": {X, U},
+		n + "-5": {B, Y}, n + "-6": {Y, U},
+		n + "-7": {B, Z}, n + "-8": {Z, U},
+		n + "-9": {Y, W}, n + "-10": {W, U}}
 	t.expectRows(n, final)
-	t.Notef("continuing branch b (…→Y→W) starts a new branch d that repeats hop B→Y — only one level of branching is modelled")
 
 	before := t.counts()
 	res := t.intent(n, U, x, "", "ok") // exact replay of the first txn
@@ -554,12 +561,9 @@ func scSequentialGrowth(t *T) {
 	t.intent(n, U, bb, "", "ok")
 	t.intent(n, U, c, "", "ok")
 
-	if t.expectRows(n, map[string]pair{n + "-1": {U, A}, n + "-2-a-1": {A, U},
-		n + "-2-b-1": {A, B}, n + "-2-b-2": {B, U},
-		n + "-2-c-1": {A, B}, n + "-2-c-2": {B, C}, n + "-2-c-3": {C, U}}) {
-		t.Warnf("a conversation that grows by one hop per txn (U→A, then U→A→B, then U→A→B→C) is stored as 3 branches with A→B repeated, not as one 4-hop trunk: " +
-			"each txn's closing response hop (…→U) differs from the next txn's, so every txn looks like a fork. Confirm this is the intended model")
-	}
+	t.expectRows(n, map[string]pair{n + "-1": {U, A}, n + "-2": {A, U},
+		n + "-3": {A, B}, n + "-4": {B, U},
+		n + "-5": {B, C}, n + "-6": {C, U}})
 }
 
 func scEpochTies(t *T) {
@@ -810,8 +814,8 @@ func scInterleavedRollback(t *T) {
 
 	t.expectPairs(n, "txn1's signature failed after txn2 (confirmed) had forked it: only txn2's path should remain",
 		[]pair{{U, A}, {A, B}, {B, Y}, {Y, U}})
-	// One path left, so it is stored as plain trunk again.
-	t.expectRows(n, map[string]pair{n + "-1": {U, A}, n + "-2": {A, B}, n + "-3": {B, Y}, n + "-4": {Y, U}})
+	// txn2's hops keep the numbers they were stored with.
+	t.expectRows(n, map[string]pair{n + "-1": {U, A}, n + "-2": {A, B}, n + "-5": {B, Y}, n + "-6": {Y, U}})
 }
 
 // scBothBranchesFail: txn1 is forked by txn2 while both are unsigned; txn1
@@ -827,7 +831,7 @@ func scBothBranchesFail(t *T) {
 	second := t.intent(n, U, b.Next(bb, Y, Code(2002), Payload("heavy COCA check failed")), "", "")
 	_, _, err := t.h.SendSig(first.ReqID, "fail")
 	t.Must(err, "first signature failure")
-	t.expectRows(n, map[string]pair{n + "-1": {U, A}, n + "-2": {A, B}, n + "-3": {B, Y}, n + "-4": {Y, U}})
+	t.expectRows(n, map[string]pair{n + "-1": {U, A}, n + "-2": {A, B}, n + "-5": {B, Y}, n + "-6": {Y, U}})
 	_, _, err = t.h.SendSig(second.ReqID, "fail")
 	t.Must(err, "second signature failure")
 	t.expectGone(n, "both txns of the intent failed their signature")
@@ -907,21 +911,7 @@ func scParallelForks(t *T) {
 	}
 
 	t.expectPairs(nft, "8 parallel forks of one intent", want)
-	letters := map[string]int{}
-	trunk := 0
-	for _, r := range t.rows(nft) {
-		parts := strings.Split(strings.TrimPrefix(r.ID, nft+"-"), "-")
-		if len(parts) == 3 {
-			letters[parts[1]]++
-		} else {
-			trunk++
-		}
-	}
-	t.Equal("trunk hops", trunk, 2)
-	t.Equal("distinct branches", len(letters), n)
-	for l, c := range letters {
-		t.Check(c == 2, "branch %s has %d hops, want 2", l, c)
-	}
+	t.Equal("hops stored", len(t.rows(nft)), 2+2*n)
 }
 
 // runParallel submits n tx+signature pairs at once and returns any errors.
@@ -954,15 +944,6 @@ func runParallel(h *Harness, n int, body func(i int) []byte) []string {
 	close(start)
 	wg.Wait()
 	return errs
-}
-
-func contains(list []string, s string) bool {
-	for _, v := range list {
-		if v == s {
-			return true
-		}
-	}
-	return false
 }
 
 // scUnregisteredActor: every actor must be registered before it transacts. A

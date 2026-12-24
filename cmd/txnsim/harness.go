@@ -252,8 +252,8 @@ func (f *FakeRubix) serve(w http.ResponseWriter, r *http.Request) {
 // the outcome so scenarios can cover found / missing / malformed / failed.
 func newFakeCBAC() *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// The same server stands in for the admin server (ADMIN_SERVICE_URL),
-		// which app registration calls before storing a tool: accept it.
+		// The same server stands in for the admin server (ADMIN_SERVICE_URL):
+		// accept whatever it is sent.
 		if strings.HasPrefix(r.URL.Path, "/agent-admin/") {
 			writeJSON(w, map[string]any{"status": true, "message": "ok", "data": nil})
 			return
@@ -401,7 +401,7 @@ type Harness struct {
 	client       *http.Client
 	tag          string
 	user         SeedUser
-	toolDID      string
+	toolDID      string // the server at the end of most chains; it signs, so it is registered as an agent
 	threatTitles map[int]string
 
 	// An admin dashboard session, created on first use (see wAdmin).
@@ -518,9 +518,10 @@ func (h *Harness) seed(ctx context.Context) error {
 	}
 
 	h.toolDID = "did:sim:" + h.tag + ":tool-github"
-	code, body, err := h.post("/core/v1/register-tool", nil, []byte(mustJSON(map[string]string{"tool_name": "GitHub (txnsim)", "tool_id": h.toolDID})))
-	if err != nil || code != http.StatusOK {
-		return fmt.Errorf("register tool: code=%d err=%v body=%s", code, err, body)
+	if _, err := h.db.ExecContext(ctx,
+		`INSERT INTO new_agents (did, name, deployer_did, organization_id) VALUES ($1, 'GitHub server (txnsim)', $2, $3)`,
+		h.toolDID, h.user.DID, simOrgID); err != nil {
+		return fmt.Errorf("seed tool server: %v", err)
 	}
 
 	h.threatTitles = map[int]string{}

@@ -3,11 +3,13 @@
 Add an admin to AgentDNA Dashboard.
 Directly inserts into the DB and registers with the agent admin server.
 
-Usage: python3 scripts/add_admin.py
+Usage: SERVICE_API_KEY=... python3 scripts/add_admin.py
+(SERVICE_API_KEY is the admin server's key, sent as X-Service-Key.)
 
 Dependencies: pip install requests psycopg2-binary
 """
 
+import os
 import uuid
 import requests
 import psycopg2
@@ -32,7 +34,10 @@ def register_with_admin_server() -> str:
         "email":    EMAIL,
         "password": PASSWORD,
     }
-    res = requests.post(url, json=payload)
+    key = os.environ.get("SERVICE_API_KEY", "").strip()
+    res = requests.post(url, json=payload, headers={"X-Service-Key": key} if key else {})
+    if res.status_code == 401:
+        raise SystemExit("Admin server refused the service key: set SERVICE_API_KEY to the admin server's value")
     data = res.json()
     if not data.get("status"):
         raise SystemExit(f"Admin server registration failed: {data.get('message')}")

@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"agentdna-ratelimit-auth/db"
 	"agentdna-ratelimit-auth/handler"
@@ -92,9 +93,12 @@ func TestWeakAuthWarningBackfill(t *testing.T) {
 		t.Errorf("before startup, missing 5104 = %v, want %v", got, want)
 	}
 
-	// Starting the server backfills them.
+	// Starting the server backfills them, in the background.
 	backend, _ := url.Parse("http://127.0.0.1:1")
 	handler.New(d, backend, handler.SessionConfig{}, org, "", "", "", "")
+	for deadline := time.Now().Add(10 * time.Second); len(ours()) > 0 && time.Now().Before(deadline); {
+		time.Sleep(50 * time.Millisecond)
+	}
 
 	for id, want := range map[string][]int64{
 		"wa-basic": {5104}, "wa-none": {5104}, "wa-done": {5104},

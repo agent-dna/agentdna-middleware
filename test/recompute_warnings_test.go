@@ -111,22 +111,27 @@ func TestRecomputeWarnings(t *testing.T) {
 		return n
 	}
 
-	// 1. Intent arrives with w-sig-1: w-4 is pulled in through the shared credential.
-	if n := recompute([]string{"w-sig-1"}, "", ""); n != 2 {
-		t.Errorf("step 1 changed %d, want 2", n)
+	// 1. Intent arrives with w-sig-1: only w-1 is recomputed. w-4 shares its
+	//    credential but is not pulled in (RecomputeWarnings: no fan-out).
+	//    w-1's 5105 still counts every resource c1 reaches (a and c).
+	if n := recompute([]string{"w-sig-1"}, "", ""); n != 1 {
+		t.Errorf("step 1 changed %d, want 1", n)
 	}
 	expect("step 1", map[string][]int64{
-		"w-1": {5101, 5105}, "w-4": {5101, 5105}, "w-2": {}, "w-3": {},
+		"w-1": {5101, 5105}, "w-4": {}, "w-2": {}, "w-3": {},
 	})
 
-	// 2. Admin trusts resource a: w-1 loses 5101, w-4 still calls untrusted c.
+	// 2. Admin trusts resource a: w-1 loses 5101. w-4 calls c, not a, so it is
+	//    not in scope.
 	if _, err := conn.Exec(`INSERT INTO resource_bases (base_url, trust_status) VALUES ('wtest-a.example', 'Trusted')`); err != nil {
 		t.Fatal(err)
 	}
 	recompute(nil, "wtest-a.example", "")
-	expect("step 2", map[string][]int64{"w-1": {5105}, "w-4": {5101, 5105}})
+	expect("step 2", map[string][]int64{"w-1": {5105}, "w-4": {}})
 
-	// 3. Admin marks c1 compromised: both its interactions gain 5107, w-2 untouched.
+	// 3. Admin marks c1 compromised: every interaction that used it is
+	//    recomputed, so both gain 5107 (and w-4 its 5101 for untrusted c).
+	//    w-2 is untouched.
 	if _, err := conn.Exec(`INSERT INTO credentials (credential_id, status) VALUES ('wtest-c1', 'compromised')`); err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +159,8 @@ func TestRecomputeWarnings(t *testing.T) {
 		t.Errorf("step 7 changed %d, want 0", n)
 	}
 
-	// 8. Concurrent recomputes serialize on the lock instead of failing.
+	// 8. Concurrent recomputes over the same interactions queue on their row
+	//    locks instead of failing or deadlocking.
 	var wg sync.WaitGroup
 	errs := make(chan error, 8)
 	for range 8 {

@@ -12,16 +12,11 @@ import (
 	"net"
 	"net/http"
 	"strings"
-	"time"
 
 	"agentdna-ratelimit-auth/db"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
-
-// adminHTTP is used for calls to the admin server made while a dashboard
-// request waits, so a hung admin server can't hang the request.
-var adminHTTP = &http.Client{Timeout: 10 * time.Second}
 
 // AdminLogin checks an admin's credentials against the admin server — the
 // only place admin passwords live — and on success opens a middleware session
@@ -49,7 +44,7 @@ func (h *Handler) AdminLogin(c *gin.Context) {
 		c.JSON(http.StatusBadGateway, Response{Status: false, Message: "Admin server unavailable"})
 		return
 	}
-	resp, err := adminHTTP.Post(endpoint, "application/json", bytes.NewReader(b))
+	resp, err := h.postAdminServer(adminHTTP, endpoint, "application/json", bytes.NewReader(b))
 	if err != nil {
 		var ne net.Error
 		if errors.As(err, &ne) && ne.Timeout() {
@@ -57,7 +52,7 @@ func (h *Handler) AdminLogin(c *gin.Context) {
 			c.JSON(http.StatusGatewayTimeout, Response{Status: false, Message: "Admin server unavailable"})
 			return
 		}
-		log.Printf("[AdminLogin] admin server unreachable username=%q err=%v", req.Username, err)
+		log.Printf("[AdminLogin] admin server call failed username=%q err=%v", req.Username, err)
 		c.JSON(http.StatusBadGateway, Response{Status: false, Message: "Admin server unavailable"})
 		return
 	}

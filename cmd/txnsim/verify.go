@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/lib/pq"
 )
 
 // Ix is one stored new_interactions row.
@@ -32,7 +34,6 @@ type ThreatRow struct {
 type PendingRow struct {
 	ReqID    string
 	Inserted []string
-	Renamed  []struct{ From, To string }
 }
 
 type AgentRow struct {
@@ -121,18 +122,11 @@ func (h *Harness) Pending(intentID string) ([]PendingRow, error) {
 		}
 		var decoded struct {
 			InsertedIDs []string `json:"insertedIds"`
-			Renamed     []struct {
-				From string `json:"from"`
-				To   string `json:"to"`
-			} `json:"renamed"`
 		}
 		if err := json.Unmarshal([]byte(payload), &decoded); err != nil {
 			return nil, fmt.Errorf("pending %s payload: %v", p.ReqID, err)
 		}
 		p.Inserted = decoded.InsertedIDs
-		for _, r := range decoded.Renamed {
-			p.Renamed = append(p.Renamed, struct{ From, To string }{r.From, r.To})
-		}
 		out = append(out, p)
 	}
 	return out, rows.Err()
@@ -149,13 +143,13 @@ func (h *Harness) Agent(did string) (*AgentRow, error) {
 	return &a, err
 }
 
-func (h *Harness) ToolAgents(toolDID string) ([]string, error) {
-	var raw string
-	if err := h.db.QueryRow(`SELECT COALESCE(agents_list,'[]') FROM new_tools WHERE did = $1`, toolDID).Scan(&raw); err != nil {
-		return nil, err
-	}
+// ToolAgents returns the agents a tool lists, or nil if it isn't registered.
+func (h *Harness) ToolAgents(keyHash string) ([]string, error) {
 	var list []string
-	err := json.Unmarshal([]byte(raw), &list)
+	err := h.db.QueryRow(`SELECT agents_list FROM new_tools WHERE key_hash = $1`, keyHash).Scan(pq.Array(&list))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
 	return list, err
 }
 
@@ -265,7 +259,7 @@ func (h *Harness) CheckInvariants(intentID string) (fails, warns []string) {
 	for _, p := range pending {
 		for _, id := range p.Inserted {
 			if _, ok := stored[id]; !ok {
-				fails = append(fails, fmt.Sprintf("pending branch %s tracks %s, which no longer exists under that id — a /signature failure can't roll it back", p.ReqID, id))
+				fails = append(fails, fmt.Sprintf("pending txn %s tracks %s, which no longer exists under that id — a /signature failure can't roll it back", p.ReqID, id))
 			}
 		}
 	}
@@ -274,69 +268,14 @@ func (h *Harness) CheckInvariants(intentID string) (fails, warns []string) {
 	return fails, warns
 }
 
-// checkHopIDs validates the "<intent>-N" / "<intent>-P-L-M" id scheme: ids
-// parse, trunk positions are contiguous from 1, no trunk row sits at or after
-// a fork position, and every branch's offsets are contiguous from 1.
+// checkHopIDs validates the "<intent>-N" id scheme. Numbers need not be
+// contiguous: rolling back one txn of an intent leaves a gap.
 func checkHopIDs(intentID string, rows []Ix) []string {
 	var fails []string
-	trunk := map[int]bool{}
-	branches := map[int]map[string][]int{}
 	for _, r := range rows {
 		rest, ok := strings.CutPrefix(r.ID, intentID+"-")
-		if !ok {
-			fails = append(fails, "interaction id "+r.ID+" doesn't start with its intent id")
-			continue
-		}
-		parts := strings.Split(rest, "-")
-		switch len(parts) {
-		case 1:
-			n, err := strconv.Atoi(parts[0])
-			if err != nil {
-				fails = append(fails, "unparseable hop id "+r.ID)
-				continue
-			}
-			trunk[n] = true
-		case 3:
-			p, e1 := strconv.Atoi(parts[0])
-			o, e2 := strconv.Atoi(parts[2])
-			if e1 != nil || e2 != nil {
-				fails = append(fails, "unparseable hop id "+r.ID)
-				continue
-			}
-			if branches[p] == nil {
-				branches[p] = map[string][]int{}
-			}
-			branches[p][parts[1]] = append(branches[p][parts[1]], o)
-		default:
-			fails = append(fails, "unparseable hop id "+r.ID)
-		}
-	}
-	for n := 1; n <= len(trunk); n++ {
-		if !trunk[n] {
-			fails = append(fails, fmt.Sprintf("trunk has a gap: %s-%d missing", intentID, n))
-			break
-		}
-	}
-	for p, letters := range branches {
-		for n := 1; n < p; n++ {
-			if !trunk[n] {
-				fails = append(fails, fmt.Sprintf("branches fork at position %d but trunk hop %s-%d (the shared prefix) is missing", p, intentID, n))
-				break
-			}
-		}
-		for n := range trunk {
-			if n >= p {
-				fails = append(fails, fmt.Sprintf("trunk row %s-%d coexists with a fork at position %d", intentID, n, p))
-			}
-		}
-		for letter, offs := range letters {
-			sort.Ints(offs)
-			for i, o := range offs {
-				if o != i+1 {
-					fails = append(fails, fmt.Sprintf("branch %s-%d-%s offsets not contiguous: %v", intentID, p, letter, offs))
-					break
-				}
-			}
+		if n, err := strconv.Atoi(rest); !ok || err != nil || n < 1 {
+			fails = append(fails, fmt.Sprintf("interaction id %s isn't %s-N", r.ID, intentID))
 		}
 	}
 	return fails

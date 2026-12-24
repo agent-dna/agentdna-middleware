@@ -22,7 +22,6 @@ func TestUnregisteredDIDsAcceptsEveryRegisteredDID(t *testing.T) {
 	cleanup := func() {
 		conn.Exec(`DELETE FROM user_dids WHERE email = $1`, email)
 		conn.Exec(`DELETE FROM new_org_users WHERE email = $1`, email)
-		conn.Exec(`DELETE FROM new_tools WHERE did = 'tool-did'`)
 		conn.Exec(`DELETE FROM new_admins WHERE did = 'admin-did'`)
 	}
 	cleanup()
@@ -36,14 +35,11 @@ func TestUnregisteredDIDsAcceptsEveryRegisteredDID(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := d.StoreNewTool("tool-did", "tool", "org"); err != nil {
-		t.Fatal(err)
-	}
 	if err := d.EnsureAdmin("admin-did", "org", "admin-key", "admin"); err != nil {
 		t.Fatal(err)
 	}
 
-	got, err := d.UnregisteredDIDs([]string{"old-did", "stranger-1", "new-did", "tool-did", "admin-did", "stranger-2"})
+	got, err := d.UnregisteredDIDs([]string{"old-did", "stranger-1", "new-did", "admin-did", "stranger-2"})
 	if err != nil {
 		t.Fatal(err)
 	}

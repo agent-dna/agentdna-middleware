@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
+	"log"
 	"strings"
 	"time"
 
@@ -340,13 +340,13 @@ func (d *DB) GetAgentsByOrg(orgID string, limit, offset int) ([]*AgentDetailReco
 			COALESCE(a.created_at, NOW()),
 			COALESCE(a.deployer_did, ''),
 			COALESCE(a.policy, ''),
-			COUNT(i.interaction_id)                                              AS total_interactions,
-			SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END)                       AS total_threats,
+			COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) AS total_interactions,
+			COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) FILTER (WHERE i.threat = 1) AS total_threats,
 			CASE
-				WHEN COUNT(i.interaction_id) = 0 THEN 100.0
+				WHEN COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) = 0 THEN 100.0
 				ELSE ROUND(CAST(
-					(1.0 - SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END) * 1.0
-					/ COUNT(i.interaction_id)) * 100 AS NUMERIC), 2)
+					(1.0 - COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) FILTER (WHERE i.threat = 1) * 1.0
+					/ COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id))) * 100 AS NUMERIC), 2)
 			END                                                                  AS score
 		FROM new_agents a
 		LEFT JOIN new_interactions i ON i.initiator_did = a.did
@@ -392,13 +392,13 @@ func (d *DB) GetAgentsByUser(userDID, orgID string, limit, offset int) ([]*Agent
 			COALESCE(a.created_at, NOW()),
 			COALESCE(a.deployer_did, ''),
 			COALESCE(a.policy, ''),
-			COUNT(i.interaction_id)                                              AS total_interactions,
-			SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END)                       AS total_threats,
+			COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) AS total_interactions,
+			COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) FILTER (WHERE i.threat = 1) AS total_threats,
 			CASE
-				WHEN COUNT(i.interaction_id) = 0 THEN 100.0
+				WHEN COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) = 0 THEN 100.0
 				ELSE ROUND(CAST(
-					(1.0 - SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END) * 1.0
-					/ COUNT(i.interaction_id)) * 100 AS NUMERIC), 2)
+					(1.0 - COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) FILTER (WHERE i.threat = 1) * 1.0
+					/ COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id))) * 100 AS NUMERIC), 2)
 			END                                                                  AS score
 		FROM new_agents a
 		LEFT JOIN new_interactions i ON i.initiator_did = a.did
@@ -459,20 +459,20 @@ func (d *DB) GetUserMetrics(userDID, orgID string) (*OrgMetrics, error) {
 		SELECT
 			(SELECT COUNT(*) FROM user_visible_agents),
 			(SELECT COUNT(*) FROM user_intents),
-			(SELECT COUNT(*) FROM new_interactions WHERE organization_id = $2 AND intent_id IN (SELECT intent_id FROM user_intents)),
-			(SELECT COUNT(*) FROM new_interactions WHERE organization_id = $2 AND threat = 1 AND intent_id IN (SELECT intent_id FROM user_intents)),
-			(SELECT COUNT(DISTINCT t.did) FROM new_tools t
+			(SELECT COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) FROM new_interactions WHERE organization_id = $2 AND intent_id IN (SELECT intent_id FROM user_intents)),
+			(SELECT COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) FROM new_interactions WHERE organization_id = $2 AND threat = 1 AND intent_id IN (SELECT intent_id FROM user_intents)),
+			(SELECT COUNT(DISTINCT t.key_hash) FROM new_tools t
 			 INNER JOIN new_interactions i
-			         ON (i.interacted_to_did = t.did OR i.initiator_did = t.did)
+			         ON i.tool_keys @> ARRAY[t.key_hash]
 			        AND i.organization_id = $2
 			 WHERE i.intent_id IN (SELECT intent_id FROM user_intents)),
 			(SELECT COUNT(*) FROM new_agents WHERE did IN (SELECT did FROM user_visible_agents) AND created_at >= $3),
 			(SELECT COUNT(*) FROM user_intents WHERE started_at >= $3),
-			(SELECT COUNT(*) FROM new_interactions WHERE organization_id = $2 AND intent_id IN (SELECT intent_id FROM user_intents) AND time >= $3),
-			(SELECT COUNT(*) FROM new_interactions WHERE organization_id = $2 AND threat = 1 AND intent_id IN (SELECT intent_id FROM user_intents) AND time >= $3),
-			(SELECT COUNT(DISTINCT t.did) FROM new_tools t
+			(SELECT COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) FROM new_interactions WHERE organization_id = $2 AND intent_id IN (SELECT intent_id FROM user_intents) AND time >= $3),
+			(SELECT COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) FROM new_interactions WHERE organization_id = $2 AND threat = 1 AND intent_id IN (SELECT intent_id FROM user_intents) AND time >= $3),
+			(SELECT COUNT(DISTINCT t.key_hash) FROM new_tools t
 			 INNER JOIN new_interactions i
-			         ON (i.interacted_to_did = t.did OR i.initiator_did = t.did)
+			         ON i.tool_keys @> ARRAY[t.key_hash]
 			        AND i.organization_id = $2
 			 WHERE i.intent_id IN (SELECT intent_id FROM user_intents) AND i.time >= $3)
 		`,
@@ -488,8 +488,8 @@ func (d *DB) GetTopAgentsByUser(userDID, orgID string, limit, offset int) ([]*Ag
 			a.did,
 			a.nft_id,
 			COALESCE(NULLIF(a.name, ''), ''),
-			COUNT(i.interaction_id)                          AS total_interactions,
-			SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END)   AS total_threats
+			COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) AS total_interactions,
+			COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) FILTER (WHERE i.threat = 1) AS total_threats
 		FROM new_agents a
 		LEFT JOIN new_interactions i ON i.initiator_did = a.did
 		WHERE a.did IN (SELECT did FROM user_visible_agents)
@@ -586,7 +586,7 @@ const intentCountsSelect = `
 	       COUNT(*) FILTER (WHERE COALESCE(t.n, 0) > 0),
 	       COALESCE(SUM(t.n), 0)
 	FROM new_intents ni
-	LEFT JOIN (SELECT intent_id, COUNT(*) AS n FROM new_interactions
+	LEFT JOIN (SELECT intent_id, COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) AS n FROM new_interactions
 	           WHERE threat = 1 GROUP BY intent_id) t ON t.intent_id = ni.intent_id
 `
 
@@ -616,11 +616,11 @@ func (d *DB) GetIntentsByUser(ctx context.Context, userDID, orgID string, filter
 		       COALESCE(ni.organization_id, ''),
 		       ni.started_at, ni.ended_at, ni.status, COALESCE(ni.review_status, 'Unreviewed'), ni.threat_detected,
 		       COALESCE(ni.flow_type, ''), COALESCE(ni.executor, 'user'), COALESCE(ni.chain_depth, 0),
-		       COUNT(i.interaction_id)                                                  AS interactions_count,
+		       COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) AS interactions_count,
 		       COUNT(DISTINCT CASE WHEN a.did IS NOT NULL THEN i.interacted_to_did END) AS agents_count,
-		       COUNT(DISTINCT CASE WHEN t.did IS NOT NULL THEN i.interacted_to_did END) AS tools_count,
-		       COALESCE(JSONB_AGG(DISTINCT JSONB_BUILD_OBJECT('did', t.did, 'name', COALESCE(t.name, ''))) FILTER (WHERE t.did IS NOT NULL), '[]') AS apps,
-		       SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END)                           AS threat_count,
+		       COUNT(DISTINCT t.key_hash) AS tools_count,
+		       COALESCE(JSONB_AGG(DISTINCT JSONB_BUILD_OBJECT('did', t.key_hash, 'name', t.name)) FILTER (WHERE t.key_hash IS NOT NULL), '[]') AS apps,
+		       COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) FILTER (WHERE i.threat = 1) AS threat_count,
 		       MIN(i.time)                                                               AS first_interaction_at,
 		       MAX(i.time)                                                               AS last_interaction_at,
 		       COALESCE((SELECT message FROM new_interactions
@@ -631,7 +631,7 @@ func (d *DB) GetIntentsByUser(ctx context.Context, userDID, orgID string, filter
 		LEFT JOIN new_agents ag_init ON ag_init.did = ni.initiator_did
 		LEFT JOIN new_interactions i ON i.intent_id = ni.intent_id
 		LEFT JOIN new_agents a ON a.did = i.interacted_to_did
-		LEFT JOIN new_tools t ON t.did = i.interacted_to_did
+		LEFT JOIN new_tools t ON t.key_hash = ANY(i.tool_keys)
 		WHERE ni.intent_id IN (SELECT intent_id FROM user_intents)`+filter.sql()+`
 		GROUP BY ni.intent_id, u.name, ag_init.name
 		ORDER BY ni.started_at DESC
@@ -752,7 +752,7 @@ func (d *DB) GetUsersByOrg(orgID string, limit, offset int) ([]*UserDetailRecord
 			COALESCE(u.name, ''),
 			COALESCE(u.created_at, NOW()),
 			COUNT(DISTINCT ni.intent_id)                                                AS total_intents,
-			COUNT(DISTINCT CASE WHEN i.threat = 1 THEN i.interaction_id END)            AS total_threats,
+			COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) FILTER (WHERE i.threat = 1) AS total_threats,
 			(SELECT COUNT(*) FROM json_array_elements_text(COALESCE(u.agent_access_list, '[]')::json)) AS access_agent_count
 		FROM new_org_users u
 		LEFT JOIN new_intents ni ON ni.initiator_did IN (SELECT unnest(dids) FROM user_dids WHERE email = u.email)
@@ -887,8 +887,8 @@ func (d *DB) GetTopThreatAgentsByOrg(orgID string, limit, offset int) ([]*AgentV
 			a.did,
 			a.nft_id,
 			COALESCE(NULLIF(a.name, ''), ''),
-			COUNT(i.interaction_id)                        AS total_interactions,
-			SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END) AS total_threats
+			COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) AS total_interactions,
+			COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) FILTER (WHERE i.threat = 1) AS total_threats
 		FROM new_agents a
 		LEFT JOIN new_interactions i ON i.initiator_did = a.did
 		WHERE a.organization_id = $1
@@ -920,8 +920,8 @@ func (d *DB) GetBottomAgentsByOrg(orgID string, limit, offset int) ([]*AgentVolu
 			a.did,
 			a.nft_id,
 			COALESCE(NULLIF(a.name, ''), ''),
-			COUNT(i.interaction_id)                          AS total_interactions,
-			SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END)   AS total_threats
+			COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) AS total_interactions,
+			COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) FILTER (WHERE i.threat = 1) AS total_threats
 		FROM new_agents a
 		LEFT JOIN new_interactions i ON i.initiator_did = a.did
 		WHERE a.organization_id = $1
@@ -962,13 +962,13 @@ func (d *DB) GetOrgMetrics(orgID string) (*OrgMetrics, error) {
 	}
 
 	if err := d.conn.QueryRow(
-		`SELECT COUNT(*) FROM new_interactions WHERE organization_id = $1`, orgID,
+		`SELECT COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) FROM new_interactions WHERE organization_id = $1`, orgID,
 	).Scan(&m.InteractionsCount); err != nil {
 		return nil, err
 	}
 
 	if err := d.conn.QueryRow(
-		`SELECT COUNT(*) FROM new_interactions WHERE organization_id = $1 AND threat = 1`, orgID,
+		`SELECT COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) FROM new_interactions WHERE organization_id = $1 AND threat = 1`, orgID,
 	).Scan(&m.ThreatCount); err != nil {
 		return nil, err
 	}
@@ -976,9 +976,9 @@ func (d *DB) GetOrgMetrics(orgID string) (*OrgMetrics, error) {
 	// Apps: distinct new_tools rows that have shown up on either side of at
 	// least one interaction in this org.
 	if err := d.conn.QueryRow(
-		`SELECT COUNT(DISTINCT t.did) FROM new_tools t
+		`SELECT COUNT(DISTINCT t.key_hash) FROM new_tools t
 		 INNER JOIN new_interactions i
-		         ON (i.interacted_to_did = t.did OR i.initiator_did = t.did)
+		         ON i.tool_keys @> ARRAY[t.key_hash]
 		        AND i.organization_id = $1`,
 		orgID,
 	).Scan(&m.AppCount); err != nil {
@@ -1006,7 +1006,7 @@ func (d *DB) GetOrgMetrics(orgID string) (*OrgMetrics, error) {
 
 	// Interactions count 24h change
 	if err := d.conn.QueryRow(
-		`SELECT COUNT(*) FROM new_interactions WHERE organization_id = $1 AND time >= $2`,
+		`SELECT COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) FROM new_interactions WHERE organization_id = $1 AND time >= $2`,
 		orgID, twentyFourHoursAgo,
 	).Scan(&m.InteractionsCount24hChange); err != nil {
 		return nil, err
@@ -1014,7 +1014,7 @@ func (d *DB) GetOrgMetrics(orgID string) (*OrgMetrics, error) {
 
 	// Threat count 24h change
 	if err := d.conn.QueryRow(
-		`SELECT COUNT(*) FROM new_interactions WHERE organization_id = $1 AND threat = 1 AND time >= $2`,
+		`SELECT COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) FROM new_interactions WHERE organization_id = $1 AND threat = 1 AND time >= $2`,
 		orgID, twentyFourHoursAgo,
 	).Scan(&m.ThreatCount24hChange); err != nil {
 		return nil, err
@@ -1023,9 +1023,9 @@ func (d *DB) GetOrgMetrics(orgID string) (*OrgMetrics, error) {
 	// App count 24h change — distinct apps with at least one interaction in
 	// the last 24h (new_tools has no created_at column to key off of).
 	if err := d.conn.QueryRow(
-		`SELECT COUNT(DISTINCT t.did) FROM new_tools t
+		`SELECT COUNT(DISTINCT t.key_hash) FROM new_tools t
 		 INNER JOIN new_interactions i
-		         ON (i.interacted_to_did = t.did OR i.initiator_did = t.did)
+		         ON i.tool_keys @> ARRAY[t.key_hash]
 		        AND i.organization_id = $1
 		 WHERE i.time >= $2`,
 		orgID, twentyFourHoursAgo,
@@ -1050,9 +1050,9 @@ func (d *DB) GetGlobalStats() (*GlobalStats, error) {
 		SELECT
 			(SELECT COUNT(*) FROM new_org_users),
 			(SELECT COUNT(*) FROM new_agents),
-			(SELECT COUNT(*) FROM new_interactions),
+			(SELECT COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) FROM new_interactions),
 			(SELECT COUNT(*) FROM new_intents),
-			(SELECT COUNT(*) FROM new_interactions WHERE threat = 1)
+			(SELECT COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) FROM new_interactions WHERE threat = 1)
 	`).Scan(&s.TotalUsers, &s.TotalAgents, &s.TotalInteractions, &s.TotalIntents, &s.TotalThreats)
 	if err != nil {
 		return nil, err
@@ -1066,8 +1066,8 @@ func (d *DB) GetTopAgentsByOrg(orgID string, limit, offset int) ([]*AgentVolumeR
 			a.did,
 			a.nft_id,
 			COALESCE(NULLIF(a.name, ''), ''),
-			COUNT(i.interaction_id)                          AS total_interactions,
-			SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END)   AS total_threats
+			COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) AS total_interactions,
+			COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) FILTER (WHERE i.threat = 1) AS total_threats
 		FROM new_agents a
 		LEFT JOIN new_interactions i ON i.initiator_did = a.did
 		WHERE a.organization_id = $1
@@ -1525,14 +1525,8 @@ func (d *DB) UpsertAgentFromNFT(nftID, did, deployerDID, orgID, policy, agentNam
 	return err
 }
 
-func (d *DB) IsNewTool(did string) bool {
-	var exists bool
-	d.conn.QueryRow(`SELECT EXISTS(SELECT 1 FROM new_tools WHERE did = $1)`, did).Scan(&exists)
-	return exists
-}
-
 // UnregisteredDIDs returns the DIDs in dids that are not a registered user,
-// admin, agent or tool, in the order given. One query for the whole list. A user
+// admin, agent or admin service, in the order given. Tools have no DID (see tools.go). One query for the whole list. A user
 // counts as registered under any DID they hold (user_dids), not only their
 // latest one, so txns signed with an older DID still pass.
 func (d *DB) UnregisteredDIDs(dids []string) ([]string, error) {
@@ -1546,7 +1540,7 @@ func (d *DB) UnregisteredDIDs(dids []string) ([]string, error) {
 		  AND NOT EXISTS (SELECT 1 FROM new_org_users u WHERE u.did = x.did)
 		  AND NOT EXISTS (SELECT 1 FROM new_admins    ad WHERE ad.did = x.did)
 		  AND NOT EXISTS (SELECT 1 FROM new_agents    a WHERE a.did = x.did)
-		  AND NOT EXISTS (SELECT 1 FROM new_tools     t WHERE t.did = x.did)
+		  AND NOT EXISTS (SELECT 1 FROM admin_services s WHERE s.did = x.did)
 		  AND NOT EXISTS (SELECT 1 FROM new_requests  r WHERE r.agent_did = x.did AND r.status IN ('pending', 'approved'))
 		ORDER BY x.pos`,
 		pq.Array(dids),
@@ -1564,12 +1558,6 @@ func (d *DB) UnregisteredDIDs(dids []string) ([]string, error) {
 		out = append(out, did)
 	}
 	return out, rows.Err()
-}
-
-func (d *DB) GetToolNameByDID(did string) (string, error) {
-	var name string
-	err := d.conn.QueryRow(`SELECT COALESCE(name, '') FROM new_tools WHERE did = $1`, did).Scan(&name)
-	return name, err
 }
 
 func (d *DB) RevokeAgent(agentDID string) error {
@@ -1684,43 +1672,25 @@ func (t *IntentTx) StoreNewInteraction(id, initiatorDID, initiatorName, interact
 	return err
 }
 
-// RenameInteractionID relabels an already-stored interaction row — used when a
-// later txn reveals that a position previously thought to be plain trunk
-// ("<intentID>-N") was actually the start of a fork, so it's retroactively
-// relabeled into branch "a" ("<intentID>-N-a-1").
-func (t *IntentTx) RenameInteractionID(oldID, newID string) error {
-	_, err := t.tx.Exec(`UPDATE new_interactions SET interaction_id = $1 WHERE interaction_id = $2`, newID, oldID)
-	return err
+// GetIntentHopIDs returns the interaction_id of every hop stored for the
+// given intent_id (nftId), unordered.
+func (t *IntentTx) GetIntentHopIDs(intentID string) ([]string, error) {
+	return hopIDs(t.tx, intentID)
 }
 
-// IntentHopRow is one stored hop of an intent (nftId), returned so the caller
-// can reconstruct the trunk/branch tree by parsing interaction_id and compare
-// against a new txn's hop sequence by (hash, from, to).
-type IntentHopRow struct {
-	InteractionID string
-	Signature     string
-	From, To      string
-}
-
-// GetIntentHops returns every stored hop for the given intent_id (nftId),
-// across every branch, unordered — the caller sorts/classifies by parsing
-// each InteractionID's numeric/branch suffix.
-func (t *IntentTx) GetIntentHops(intentID string) ([]IntentHopRow, error) {
-	rows, err := t.tx.Query(
-		`SELECT interaction_id, COALESCE(signature, ''), initiator_did, interacted_to_did FROM new_interactions WHERE intent_id = $1`,
-		intentID,
-	)
+func hopIDs(tx *sql.Tx, intentID string) ([]string, error) {
+	rows, err := tx.Query(`SELECT interaction_id FROM new_interactions WHERE intent_id = $1`, intentID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []IntentHopRow
+	var out []string
 	for rows.Next() {
-		var r IntentHopRow
-		if err := rows.Scan(&r.InteractionID, &r.Signature, &r.From, &r.To); err != nil {
+		var id string
+		if err := rows.Scan(&id); err != nil {
 			return nil, err
 		}
-		out = append(out, r)
+		out = append(out, id)
 	}
 	return out, rows.Err()
 }
@@ -1752,9 +1722,9 @@ func (t *IntentTx) StoreIntent(intentID, initiatorDID, initiatorName, orgID, flo
 	return err
 }
 
-// MergeIntentBranch folds a later txn's branch into an already-existing
-// intent (nftId): the interaction_ids list, threat flag and chain depth all
-// need to account for every branch now, not just the one this txn added.
+// MergeIntentBranch folds a later txn into an already-existing intent (nftId):
+// the interaction_ids list, threat flag and chain depth all need to account
+// for every txn, not just this one.
 func (t *IntentTx) MergeIntentBranch(intentID string, chainDepth int, threatDetected bool, interactionIDs []string) error {
 	interactionIDsJSON, err := json.Marshal(interactionIDs)
 	if err != nil {
@@ -1776,37 +1746,17 @@ func (t *IntentTx) MergeIntentBranch(intentID string, chainDepth int, threatDete
 	return err
 }
 
-// RenamedInteractionID records a trunk row relabeled into a branch when a
-// later txn revealed its position was actually a fork point (e.g.
-// "nft-3" -> "nft-3-a-1"). Kept so a failed /signature confirmation for the
-// *new* branch can undo the relabel and restore the original trunk numbering.
-type RenamedInteractionID struct {
-	From string `json:"from"`
-	To   string `json:"to"`
-}
-
 // pendingBranchPayload is the JSON blob stored in pending_branches.payload.
+// Rows written earlier also carry "insertedKeys", which is ignored.
 type pendingBranchPayload struct {
-	InsertedIDs  []string               `json:"insertedIds"`
-	InsertedKeys []HopKey               `json:"insertedKeys,omitempty"`
-	Renamed      []RenamedInteractionID `json:"renamed"`
-}
-
-// HopKey identifies a stored hop independently of its interaction_id, which a
-// later fork may relabel: the envelope's signature plus the receiver — the
-// same identity resolveBranchIDs matches hops on.
-type HopKey struct {
-	Signature string `json:"signature"`
-	To        string `json:"to"`
+	InsertedIDs []string `json:"insertedIds"`
 }
 
 // InsertPendingBranch records, keyed by the /rubix/v1/tx response's result.id,
-// which hops this call inserted (and which existing rows it relabeled into a
-// branch) — the only way to find those rows again once the /rubix/v1/signature
-// call arrives as a separate HTTP request. Hops are recorded by HopKey, so a
-// fork relabeling them in between doesn't lose them.
-func (d *DB) InsertPendingBranch(reqID, intentID string, insertedIDs []string, insertedKeys []HopKey, renamed []RenamedInteractionID) error {
-	payload, err := json.Marshal(pendingBranchPayload{InsertedIDs: insertedIDs, InsertedKeys: insertedKeys, Renamed: renamed})
+// which hops this call inserted — the only way to find those rows again once
+// the /rubix/v1/signature call arrives as a separate HTTP request.
+func (d *DB) InsertPendingBranch(reqID, intentID string, insertedIDs []string) error {
+	payload, err := json.Marshal(pendingBranchPayload{InsertedIDs: insertedIDs})
 	if err != nil {
 		return err
 	}
@@ -1826,48 +1776,13 @@ func (d *DB) DeletePendingBranch(reqID string) error {
 	return err
 }
 
-// collectToolAgentPairsByIDs is collectToolAgentPairs restricted to an
-// explicit list of interaction_ids rather than a single WHERE column match —
-// used when rolling back a specific branch's rows (identified by id list),
-// not a whole intent/provenance group.
-func collectToolAgentPairsByIDs(tx *sql.Tx, ids []string) ([]toolAgentPair, error) {
-	if len(ids) == 0 {
-		return nil, nil
-	}
-	rows, err := tx.Query(`
-		SELECT DISTINCT ni.initiator_did, ni.interacted_to_did
-		FROM new_interactions ni
-		JOIN new_tools t ON t.did = ni.interacted_to_did
-		WHERE ni.interaction_id = ANY($1)`,
-		pq.Array(ids),
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var pairs []toolAgentPair
-	for rows.Next() {
-		var p toolAgentPair
-		if err := rows.Scan(&p.agentDID, &p.toolDID); err != nil {
-			return nil, err
-		}
-		pairs = append(pairs, p)
-	}
-	return pairs, rows.Err()
-}
-
-// RollbackBranch undoes one txn's contribution to an intent, under the
-// intent's lock. The txn's hops are found by HopKey (legacyIDs only for
-// pending rows recorded before keys existed), so rows a later fork relabeled
-// are still found. Then:
-//   - a hop that a surviving hop builds on (the trunk prefix before a fork, or
-//     earlier hops of the same branch) is kept, and handed to the intent's
-//     other pending txns so it still goes if they fail too;
-//   - if a single branch is left at the fork, it is relabeled back to trunk;
-//   - threat rows only the deleted hops pointed to are deleted, and the
-//     intent's interaction_ids and threat_detected are recomputed — or the
-//     intent row is deleted when no hop is left.
-func (d *DB) RollbackBranch(intentID string, keys []HopKey, legacyIDs []string) (int64, int64, error) {
+// RollbackBranch deletes one txn's hops (its branch, by interaction_id) from
+// an intent, under the intent's lock. Every branch stores its own copy of its
+// hops, so no other txn's rows are touched. Threat rows only the deleted hops
+// pointed to are deleted too, and the intent's interaction_ids and
+// threat_detected are recomputed — or the intent row is deleted when no hop is
+// left.
+func (d *DB) RollbackBranch(intentID string, ids []string) (int64, int64, error) {
 	tx, err := d.conn.Begin()
 	if err != nil {
 		return 0, 0, err
@@ -1875,89 +1790,41 @@ func (d *DB) RollbackBranch(intentID string, keys []HopKey, legacyIDs []string) 
 	defer tx.Rollback() // no-op after a successful Commit
 
 	// Same per-intent lock as WithIntentLock, so a rollback can't interleave
-	// with another txn of this intent resolving/relabeling branches.
+	// with another txn of this intent being stored.
 	if err := lockIntent(tx, intentID); err != nil {
 		return 0, 0, err
 	}
 
-	rows, err := tx.Query(`SELECT interaction_id, signature, interacted_to_did, COALESCE(threat_id, '')
-		FROM new_interactions WHERE intent_id = $1`, intentID)
+	toolRows, err := tx.Query(`SELECT DISTINCT unnest(tool_keys) FROM new_interactions WHERE interaction_id = ANY($1)`, pq.Array(ids))
 	if err != nil {
 		return 0, 0, err
 	}
-	type hopRow struct {
-		id, threatID string
-		key          HopKey
-	}
-	var all []hopRow
-	for rows.Next() {
-		var r hopRow
-		if err := rows.Scan(&r.id, &r.key.Signature, &r.key.To, &r.threatID); err != nil {
-			rows.Close()
-			return 0, 0, err
-		}
-		all = append(all, r)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, 0, err
-	}
-
-	wantKey := map[HopKey]bool{}
-	for _, k := range keys {
-		if k.Signature != "" {
-			wantKey[k] = true
-		}
-	}
-	wantID := map[string]bool{}
-	for _, id := range legacyIDs {
-		wantID[id] = true
-	}
-	var drop, keep []hopRow
-	for _, r := range all {
-		if (len(keys) > 0 && wantKey[r.key]) || (len(keys) == 0 && wantID[r.id]) {
-			drop = append(drop, r)
-		} else {
-			keep = append(keep, r)
-		}
-	}
-
-	needed := map[string]bool{}
-	for _, r := range keep {
-		for _, a := range hopAncestors(intentID, r.id) {
-			needed[a] = true
-		}
-	}
-	var delIDs, threatIDs []string
-	var protected []HopKey
-	survivors := make([]string, 0, len(keep)+len(drop))
-	for _, r := range keep {
-		survivors = append(survivors, r.id)
-	}
-	for _, r := range drop {
-		if needed[r.id] {
-			protected = append(protected, r.key)
-			survivors = append(survivors, r.id)
-			continue
-		}
-		delIDs = append(delIDs, r.id)
-		if r.threatID != "" {
-			threatIDs = append(threatIDs, r.threatID)
-		}
-	}
-
-	pairs, err := collectToolAgentPairsByIDs(tx, delIDs)
+	toolKeys, err := scanStrings(toolRows)
 	if err != nil {
 		return 0, 0, err
 	}
 
 	var interactionsDeleted int64
-	if len(delIDs) > 0 {
-		res, err := tx.Exec(`DELETE FROM new_interactions WHERE interaction_id = ANY($1)`, pq.Array(delIDs))
-		if err != nil {
+	var threatIDs []string
+	rows, err := tx.Query(`DELETE FROM new_interactions WHERE intent_id = $1 AND interaction_id = ANY($2)
+		RETURNING COALESCE(threat_id, '')`, intentID, pq.Array(ids))
+	if err != nil {
+		return 0, 0, err
+	}
+	for rows.Next() {
+		var threatID string
+		if err := rows.Scan(&threatID); err != nil {
+			rows.Close()
 			return 0, 0, err
 		}
-		interactionsDeleted, _ = res.RowsAffected()
+		interactionsDeleted++
+		if threatID != "" {
+			threatIDs = append(threatIDs, threatID)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, 0, err
 	}
 	if len(threatIDs) > 0 {
 		if _, err := tx.Exec(`DELETE FROM threats WHERE id = ANY($1)
@@ -1965,149 +1832,42 @@ func (d *DB) RollbackBranch(intentID string, keys []HopKey, legacyIDs []string) 
 			return 0, 0, err
 		}
 	}
-	for _, r := range collapseLoneBranch(intentID, survivors) {
-		if _, err := tx.Exec(`UPDATE new_interactions SET interaction_id = $1 WHERE interaction_id = $2`, r.To, r.From); err != nil {
-			return 0, 0, err
-		}
-	}
 
+	remaining, err := hopIDs(tx, intentID)
+	if err != nil {
+		return 0, 0, err
+	}
 	var intentsDeleted int64
-	if len(survivors) == 0 {
+	if len(remaining) == 0 {
 		res, err := tx.Exec(`DELETE FROM new_intents WHERE intent_id = $1`, intentID)
 		if err != nil {
 			return 0, 0, err
 		}
 		intentsDeleted, _ = res.RowsAffected()
-	} else if _, err := tx.Exec(`
-		UPDATE new_intents SET
-			interaction_ids = (SELECT COALESCE(json_agg(interaction_id ORDER BY time, interaction_id), '[]')::text
-			                   FROM new_interactions WHERE intent_id = $1),
-			threat_detected = CASE WHEN EXISTS (SELECT 1 FROM new_interactions WHERE intent_id = $1 AND threat = 1) THEN 1 ELSE 0 END
-		WHERE intent_id = $1`, intentID); err != nil {
-		return 0, 0, err
-	}
-
-	if len(protected) > 0 {
-		if err := addPendingKeys(tx, intentID, protected); err != nil {
+	} else {
+		SortHopIDs(intentID, remaining)
+		remainingJSON, err := json.Marshal(remaining)
+		if err != nil {
+			return 0, 0, err
+		}
+		if _, err := tx.Exec(`
+			UPDATE new_intents SET
+				interaction_ids = $2,
+				threat_detected = CASE WHEN EXISTS (SELECT 1 FROM new_interactions WHERE intent_id = $1 AND threat = 1) THEN 1 ELSE 0 END
+			WHERE intent_id = $1`, intentID, string(remainingJSON)); err != nil {
 			return 0, 0, err
 		}
 	}
-	if err := pruneToolAgentsList(tx, pairs); err != nil {
+
+	if err := tx.Commit(); err != nil {
 		return 0, 0, err
 	}
-
-	return interactionsDeleted, intentsDeleted, tx.Commit()
-}
-
-// addPendingKeys hands hops kept by a rollback (only because another branch
-// builds on them) to the intent's other pending txns, so they are removed
-// after all if those txns fail too.
-func addPendingKeys(tx *sql.Tx, intentID string, keys []HopKey) error {
-	rows, err := tx.Query(`SELECT req_id, payload FROM pending_branches WHERE intent_id = $1`, intentID)
-	if err != nil {
-		return err
+	// The hops are gone whatever happens here. A failure leaves the tools'
+	// totals behind until the next SyncTools that touches them.
+	if err := d.refreshTools(toolKeys); err != nil {
+		log.Printf("[tools] rollback of intent %s: %v", intentID, err)
 	}
-	updated := map[string]string{}
-	for rows.Next() {
-		var reqID, raw string
-		if err := rows.Scan(&reqID, &raw); err != nil {
-			rows.Close()
-			return err
-		}
-		var p pendingBranchPayload
-		if json.Unmarshal([]byte(raw), &p) != nil || len(p.InsertedKeys) == 0 {
-			continue // legacy ID-only payloads can't be extended safely
-		}
-		p.InsertedKeys = append(p.InsertedKeys, keys...)
-		b, err := json.Marshal(p)
-		if err != nil {
-			rows.Close()
-			return err
-		}
-		updated[reqID] = string(b)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for reqID, payload := range updated {
-		if _, err := tx.Exec(`UPDATE pending_branches SET payload = $2 WHERE req_id = $1`, reqID, payload); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// hopPos is a parsed interaction id: trunk "<intent>-N" or branch
-// "<intent>-P-L-O" (fork position P, letter L, offset O).
-type hopPos struct {
-	trunk  bool
-	n, off int
-	letter string
-}
-
-func parseHopPos(intentID, id string) (hopPos, bool) {
-	rest, ok := strings.CutPrefix(id, intentID+"-")
-	if !ok {
-		return hopPos{}, false
-	}
-	parts := strings.Split(rest, "-")
-	switch len(parts) {
-	case 1:
-		n, err := strconv.Atoi(parts[0])
-		return hopPos{trunk: true, n: n}, err == nil
-	case 3:
-		n, e1 := strconv.Atoi(parts[0])
-		o, e2 := strconv.Atoi(parts[2])
-		return hopPos{n: n, letter: parts[1], off: o}, e1 == nil && e2 == nil
-	}
-	return hopPos{}, false
-}
-
-// hopAncestors lists the ids of the hops id builds on: the trunk before it
-// and, for a branch hop, the earlier hops of its branch.
-func hopAncestors(intentID, id string) []string {
-	p, ok := parseHopPos(intentID, id)
-	if !ok {
-		return nil
-	}
-	var out []string
-	for i := 1; i < p.n; i++ {
-		out = append(out, fmt.Sprintf("%s-%d", intentID, i))
-	}
-	if !p.trunk {
-		for o := 1; o < p.off; o++ {
-			out = append(out, fmt.Sprintf("%s-%d-%s-%d", intentID, p.n, p.letter, o))
-		}
-	}
-	return out
-}
-
-// collapseLoneBranch returns the relabels that turn the only branch left at a
-// fork back into trunk ("<intent>-P-L-O" -> "<intent>-(P+O-1)"), so a
-// workflow with one path is always stored as plain trunk.
-func collapseLoneBranch(intentID string, ids []string) []RenamedInteractionID {
-	letters := map[string]bool{}
-	var branch []hopPos
-	for _, id := range ids {
-		p, ok := parseHopPos(intentID, id)
-		if !ok || p.trunk {
-			continue
-		}
-		letters[fmt.Sprintf("%d-%s", p.n, p.letter)] = true
-		branch = append(branch, p)
-	}
-	if len(letters) != 1 {
-		return nil
-	}
-	out := make([]RenamedInteractionID, 0, len(branch))
-	for _, p := range branch {
-		out = append(out, RenamedInteractionID{
-			From: fmt.Sprintf("%s-%d-%s-%d", intentID, p.n, p.letter, p.off),
-			To:   fmt.Sprintf("%s-%d", intentID, p.n+p.off-1),
-		})
-	}
-	return out
+	return interactionsDeleted, intentsDeleted, nil
 }
 
 // RollbackPendingBranch is RollbackBranch for the /rubix/v1/signature failure
@@ -2127,7 +1887,7 @@ func (d *DB) RollbackPendingBranch(reqID string) (interactionsDeleted, intentsDe
 	if err := json.Unmarshal([]byte(payloadJSON), &payload); err != nil {
 		return 0, 0, false, err
 	}
-	interactionsDeleted, intentsDeleted, err = d.RollbackBranch(intentID, payload.InsertedKeys, payload.InsertedIDs)
+	interactionsDeleted, intentsDeleted, err = d.RollbackBranch(intentID, payload.InsertedIDs)
 	if err != nil {
 		return 0, 0, false, err
 	}
@@ -2135,48 +1895,6 @@ func (d *DB) RollbackPendingBranch(reqID string) (interactionsDeleted, intentsDe
 		return 0, 0, false, err
 	}
 	return interactionsDeleted, intentsDeleted, true, nil
-}
-
-// toolAgentPair is one (agent, tool) combination touched by interactions
-// that are about to be deleted — captured before the delete so
-// pruneToolAgentsList can tell afterward whether the pair has any
-// interaction left at all.
-type toolAgentPair struct {
-	agentDID, toolDID string
-}
-
-// pruneToolAgentsList drops each pair's agentDID from its tool's agents_list
-// once that agent has no interaction with the tool left at all — agents_list
-// (populated by AddAgentToToolList as interactions happen) otherwise only
-// ever grows, so an agent whose sole interaction with a tool gets deleted
-// (a failed /tx rolled back) would stay listed as having contacted it
-// forever.
-func pruneToolAgentsList(tx *sql.Tx, pairs []toolAgentPair) error {
-	for _, p := range pairs {
-		var remaining int
-		if err := tx.QueryRow(
-			`SELECT COUNT(*) FROM new_interactions WHERE initiator_did = $1 AND interacted_to_did = $2`,
-			p.agentDID, p.toolDID,
-		).Scan(&remaining); err != nil {
-			return err
-		}
-		if remaining > 0 {
-			continue
-		}
-		if _, err := tx.Exec(`
-			UPDATE new_tools
-			SET agents_list = (
-				SELECT COALESCE(jsonb_agg(elem), '[]'::jsonb)::text
-				FROM jsonb_array_elements_text(COALESCE(NULLIF(agents_list,'')::jsonb, '[]'::jsonb)) AS elem
-				WHERE elem <> $2
-			)
-			WHERE did = $1`,
-			p.toolDID, p.agentDID,
-		); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (d *DB) CountInteractionsByAgent(agentDID string) (int, error) {
@@ -2257,11 +1975,11 @@ func (d *DB) GetIntentsByOrg(ctx context.Context, orgID string, filter IntentFil
 		       COALESCE(ni.organization_id, ''),
 		       ni.started_at, ni.ended_at, ni.status, COALESCE(ni.review_status, 'Unreviewed'), ni.threat_detected,
 		       COALESCE(ni.flow_type, ''), COALESCE(ni.executor, 'user'), COALESCE(ni.chain_depth, 0),
-		       COUNT(i.interaction_id)                                                AS interactions_count,
+		       COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) AS interactions_count,
 		       COUNT(DISTINCT CASE WHEN a.did IS NOT NULL THEN i.interacted_to_did END) AS agents_count,
-		       COUNT(DISTINCT CASE WHEN t.did IS NOT NULL THEN i.interacted_to_did END) AS tools_count,
-		       COALESCE(JSONB_AGG(DISTINCT JSONB_BUILD_OBJECT('did', t.did, 'name', COALESCE(t.name, ''))) FILTER (WHERE t.did IS NOT NULL), '[]') AS apps,
-		       SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END)                          AS threat_count,
+		       COUNT(DISTINCT t.key_hash) AS tools_count,
+		       COALESCE(JSONB_AGG(DISTINCT JSONB_BUILD_OBJECT('did', t.key_hash, 'name', t.name)) FILTER (WHERE t.key_hash IS NOT NULL), '[]') AS apps,
+		       COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) FILTER (WHERE i.threat = 1) AS threat_count,
 		       MIN(i.time)                                                             AS first_interaction_at,
 		       MAX(i.time)                                                             AS last_interaction_at,
 		       COALESCE((SELECT message FROM new_interactions
@@ -2272,7 +1990,7 @@ func (d *DB) GetIntentsByOrg(ctx context.Context, orgID string, filter IntentFil
 		LEFT JOIN new_agents ag_init ON ag_init.did = ni.initiator_did
 		LEFT JOIN new_interactions i ON i.intent_id = ni.intent_id
 		LEFT JOIN new_agents a ON a.did = i.interacted_to_did
-		LEFT JOIN new_tools t ON t.did = i.interacted_to_did
+		LEFT JOIN new_tools t ON t.key_hash = ANY(i.tool_keys)
 		WHERE ni.organization_id = $1`+filter.sql()+`
 		GROUP BY ni.intent_id, u.name, ag_init.name
 		ORDER BY ni.started_at DESC
@@ -2337,11 +2055,11 @@ func (d *DB) GetAgentIntents(agentDID, orgID string, limit, offset int) ([]*Inte
 		       COALESCE(ni.organization_id, ''),
 		       ni.started_at, ni.ended_at, ni.status, COALESCE(ni.review_status, 'Unreviewed'), ni.threat_detected,
 		       COALESCE(ni.flow_type, ''), COALESCE(ni.executor, 'user'), COALESCE(ni.chain_depth, 0),
-		       COUNT(i.interaction_id)                                                  AS interactions_count,
+		       COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) AS interactions_count,
 		       COUNT(DISTINCT CASE WHEN a.did IS NOT NULL THEN i.interacted_to_did END) AS agents_count,
-		       COUNT(DISTINCT CASE WHEN t.did IS NOT NULL THEN i.interacted_to_did END) AS tools_count,
-		       COALESCE(JSONB_AGG(DISTINCT JSONB_BUILD_OBJECT('did', t.did, 'name', COALESCE(t.name, ''))) FILTER (WHERE t.did IS NOT NULL), '[]') AS apps,
-		       SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END)                           AS threat_count,
+		       COUNT(DISTINCT t.key_hash) AS tools_count,
+		       COALESCE(JSONB_AGG(DISTINCT JSONB_BUILD_OBJECT('did', t.key_hash, 'name', t.name)) FILTER (WHERE t.key_hash IS NOT NULL), '[]') AS apps,
+		       COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) FILTER (WHERE i.threat = 1) AS threat_count,
 		       MIN(i.time)                                                               AS first_interaction_at,
 		       MAX(i.time)                                                               AS last_interaction_at,
 		       COALESCE((SELECT message FROM new_interactions
@@ -2352,7 +2070,7 @@ func (d *DB) GetAgentIntents(agentDID, orgID string, limit, offset int) ([]*Inte
 		LEFT JOIN new_agents ag_init ON ag_init.did = ni.initiator_did
 		LEFT JOIN new_interactions i ON i.intent_id = ni.intent_id
 		LEFT JOIN new_agents a ON a.did = i.interacted_to_did
-		LEFT JOIN new_tools t ON t.did = i.interacted_to_did
+		LEFT JOIN new_tools t ON t.key_hash = ANY(i.tool_keys)
 		WHERE ni.organization_id = $2
 		  AND EXISTS (SELECT 1 FROM new_interactions ai
 		              WHERE ai.intent_id = ni.intent_id AND ai.initiator_did = $1)
@@ -2397,18 +2115,13 @@ func (d *DB) GetAgentIntents(agentDID, orgID string, limit, offset int) ([]*Inte
 	return result, rows.Err()
 }
 
-// GetAgentInteractedApps returns the distinct tools (from the new_tools table) that the
-// agent has interacted with — either as initiator or recipient in new_interactions.
+// GetAgentInteractedApps returns the names of the tools the agent has called.
 func (d *DB) GetAgentInteractedApps(agentDID string) ([]string, error) {
 	rows, err := d.conn.Query(`
-		SELECT DISTINCT a.name
-		FROM new_tools a
-		WHERE a.did IN (
-			SELECT interacted_to_did FROM new_interactions WHERE initiator_did = $1
-			UNION
-			SELECT initiator_did FROM new_interactions WHERE interacted_to_did = $1
-		)
-		ORDER BY a.name ASC`,
+		SELECT DISTINCT t.name
+		FROM new_tools t
+		WHERE t.key_hash IN (SELECT unnest(tool_keys) FROM new_interactions WHERE initiator_did = $1)
+		ORDER BY t.name ASC`,
 		agentDID,
 	)
 	if err != nil {
@@ -2435,13 +2148,13 @@ func (d *DB) GetAgentInfo(agentDID string) (*AgentDetailRecord, error) {
 			COALESCE(a.created_at, NOW()),
 			COALESCE(a.deployer_did, ''),
 			COALESCE(a.policy, ''),
-			COUNT(i.interaction_id)                                              AS total_interactions,
-			SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END)                       AS total_threats,
+			COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) AS total_interactions,
+			COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) FILTER (WHERE i.threat = 1) AS total_threats,
 			CASE
-				WHEN COUNT(i.interaction_id) = 0 THEN 100.0
+				WHEN COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) = 0 THEN 100.0
 				ELSE ROUND(CAST(
-					(1.0 - SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END) * 1.0
-					/ COUNT(i.interaction_id)) * 100 AS NUMERIC), 2)
+					(1.0 - COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) FILTER (WHERE i.threat = 1) * 1.0
+					/ COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id))) * 100 AS NUMERIC), 2)
 			END                                                                  AS score,
 			a.revoked
 		FROM new_agents a
@@ -2468,10 +2181,10 @@ func (d *DB) GetIntentInfo(intentID string) (*IntentRecord, error) {
 		       COALESCE(ni.organization_id, ''),
 		       ni.started_at, ni.ended_at, ni.status, COALESCE(ni.review_status, 'Unreviewed'), ni.threat_detected,
 		       COALESCE(ni.flow_type, ''), COALESCE(ni.executor, 'user'), COALESCE(ni.chain_depth, 0),
-		       COUNT(i.interaction_id)                                                AS interactions_count,
+		       COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) AS interactions_count,
 		       COUNT(DISTINCT CASE WHEN a.did IS NOT NULL THEN i.interacted_to_did END) AS agents_count,
-		       COUNT(DISTINCT CASE WHEN t.did IS NOT NULL THEN i.interacted_to_did END) AS tools_count,
-		       COALESCE(JSONB_AGG(DISTINCT JSONB_BUILD_OBJECT('did', t.did, 'name', COALESCE(t.name, ''))) FILTER (WHERE t.did IS NOT NULL), '[]') AS apps,
+		       COUNT(DISTINCT t.key_hash) AS tools_count,
+		       COALESCE(JSONB_AGG(DISTINCT JSONB_BUILD_OBJECT('did', t.key_hash, 'name', t.name)) FILTER (WHERE t.key_hash IS NOT NULL), '[]') AS apps,
 		       MIN(i.time)                                                             AS first_interaction_at,
 		       MAX(i.time)                                                             AS last_interaction_at
 		FROM new_intents ni
@@ -2480,7 +2193,7 @@ func (d *DB) GetIntentInfo(intentID string) (*IntentRecord, error) {
 		LEFT JOIN new_agents ag_init ON ag_init.did = ni.initiator_did
 		LEFT JOIN new_interactions i ON i.intent_id = ni.intent_id
 		LEFT JOIN new_agents a ON a.did = i.interacted_to_did
-		LEFT JOIN new_tools t ON t.did = i.interacted_to_did
+		LEFT JOIN new_tools t ON t.key_hash = ANY(i.tool_keys)
 		WHERE ni.intent_id = $1
 		GROUP BY ni.intent_id, u.name, ag_init.name`, intentID,
 	).Scan(
@@ -2602,73 +2315,30 @@ func (d *DB) GetInteractionRawDataByIntent(intentID string) (map[string]json.Raw
 	return result, rows.Err()
 }
 
-func (d *DB) GetToolByNameOrDID(query, orgID string) (*ToolRecord, error) {
-	r := &ToolRecord{}
-	var lastAt sql.NullTime
-	err := d.conn.QueryRow(`
-		SELECT
-			t.did,
-			t.name,
-			COUNT(i.interaction_id)                                                     AS total_interactions,
-			SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END)                              AS total_threats,
-			COUNT(DISTINCT i.intent_id)                                                 AS total_intents,
-			COUNT(DISTINCT a.did)                                                       AS total_agents,
-			CASE
-				WHEN COUNT(i.interaction_id) = 0 THEN 100.0
-				ELSE ROUND(CAST(
-					(1.0 - SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END) * 1.0
-					/ COUNT(i.interaction_id)) * 100 AS NUMERIC), 2)
-			END AS score,
-			MAX(i.time) AS last_interacted_at
-		FROM new_tools t
-		-- Count the tool's traffic whichever side of the interaction it's on
-		-- (interacted_to_did for tool-called-by-agent, initiator_did for the
-		-- rarer tool-initiates-a-response direction).
-		LEFT JOIN new_interactions i
-		       ON (i.interacted_to_did = t.did OR i.initiator_did = t.did)
-		      AND i.organization_id = $1
-		-- The "other party" on that interaction — whichever side isn't this tool.
-		LEFT JOIN new_agents a
-		       ON a.did = CASE WHEN i.interacted_to_did = t.did THEN i.initiator_did ELSE i.interacted_to_did END
-		WHERE t.organization_id = $1
-		  AND (t.did = $2 OR t.name = $2)
-		GROUP BY t.did, t.name
-		LIMIT 1`,
-		orgID, query,
-	).Scan(&r.DID, &r.Name, &r.TotalInteractions, &r.TotalThreats, &r.TotalIntents, &r.TotalAgents, &r.Score, &lastAt)
-	if err != nil {
-		return nil, err
-	}
-	if lastAt.Valid {
-		r.LastInteractedAt = &lastAt.Time
-	}
-	return r, nil
-}
-
-func (d *DB) CountIntentsByTool(toolDID, orgID string) (int, error) {
+func (d *DB) CountIntentsByTool(keyHash, orgID string) (int, error) {
 	var total int
 	err := d.conn.QueryRow(`
 		SELECT COUNT(DISTINCT ni.intent_id)
 		FROM new_intents ni
 		JOIN new_interactions i ON i.intent_id = ni.intent_id
-		WHERE i.interacted_to_did = $1 AND ni.organization_id = $2`,
-		toolDID, orgID,
+		WHERE i.tool_keys @> ARRAY[$1::text] AND ni.organization_id = $2`,
+		keyHash, orgID,
 	).Scan(&total)
 	return total, err
 }
 
-func (d *DB) GetIntentsByTool(toolDID, orgID string, limit, offset int) ([]*IntentRecord, error) {
+func (d *DB) GetIntentsByTool(keyHash, orgID string, limit, offset int) ([]*IntentRecord, error) {
 	rows, err := d.conn.Query(`
 		SELECT ni.intent_id, ni.initiator_did,
 		       COALESCE(NULLIF(u.name, ''), NULLIF(ag_init.name, ''), NULLIF(ni.initiator_name, ''), ''),
 		       COALESCE(ni.organization_id, ''),
 		       ni.started_at, ni.ended_at, ni.status, ni.threat_detected,
 		       COALESCE(ni.flow_type, ''), COALESCE(ni.executor, 'user'), COALESCE(ni.chain_depth, 0),
-		       COUNT(ix.interaction_id)                                                 AS interactions_count,
+		       COUNT(DISTINCT COALESCE(NULLIF(ix.signature, ''), ix.interaction_id)) AS interactions_count,
 		       COUNT(DISTINCT CASE WHEN a.did IS NOT NULL THEN ix.interacted_to_did END) AS agents_count,
-		       COUNT(DISTINCT CASE WHEN t.did IS NOT NULL THEN ix.interacted_to_did END) AS tools_count,
-		       COALESCE(JSONB_AGG(DISTINCT JSONB_BUILD_OBJECT('did', t.did, 'name', COALESCE(t.name, ''))) FILTER (WHERE t.did IS NOT NULL), '[]') AS apps,
-		       SUM(CASE WHEN ix.threat = 1 THEN 1 ELSE 0 END)                           AS threat_count,
+		       COUNT(DISTINCT t.key_hash) AS tools_count,
+		       COALESCE(JSONB_AGG(DISTINCT JSONB_BUILD_OBJECT('did', t.key_hash, 'name', t.name)) FILTER (WHERE t.key_hash IS NOT NULL), '[]') AS apps,
+		       COUNT(DISTINCT COALESCE(NULLIF(ix.signature, ''), ix.interaction_id)) FILTER (WHERE ix.threat = 1) AS threat_count,
 		       MIN(ix.time)                                                              AS first_interaction_at,
 		       MAX(ix.time)                                                              AS last_interaction_at,
 		       COALESCE((SELECT message FROM new_interactions
@@ -2679,16 +2349,16 @@ func (d *DB) GetIntentsByTool(toolDID, orgID string, limit, offset int) ([]*Inte
 		LEFT JOIN new_agents ag_init ON ag_init.did = ni.initiator_did
 		LEFT JOIN new_interactions ix ON ix.intent_id = ni.intent_id
 		LEFT JOIN new_agents a ON a.did = ix.interacted_to_did
-		LEFT JOIN new_tools t ON t.did = ix.interacted_to_did
+		LEFT JOIN new_tools t ON t.key_hash = ANY(ix.tool_keys)
 		WHERE ni.organization_id = $2
 		  -- EXISTS, not a JOIN: joining the tool's hops multiplied every
 		  -- aggregate by how many times the intent called this tool.
 		  AND EXISTS (SELECT 1 FROM new_interactions tool_ix
-		              WHERE tool_ix.intent_id = ni.intent_id AND tool_ix.interacted_to_did = $1)
+		              WHERE tool_ix.intent_id = ni.intent_id AND tool_ix.tool_keys @> ARRAY[$1::text])
 		GROUP BY ni.intent_id, u.name, ag_init.name
 		ORDER BY ni.started_at DESC
 		LIMIT $3 OFFSET $4`,
-		toolDID, orgID, limit, offset,
+		keyHash, orgID, limit, offset,
 	)
 	if err != nil {
 		return nil, err
@@ -2726,138 +2396,20 @@ func (d *DB) GetIntentsByTool(toolDID, orgID string, limit, offset int) ([]*Inte
 	return result, nil
 }
 
-// StoreNewTool inserts a tool; a tool whose DID is already stored is left as is.
-func (d *DB) StoreNewTool(did, name, orgID string) error {
-	_, err := d.conn.Exec(
-		`INSERT INTO new_tools (did, name, organization_id) VALUES ($1, $2, $3) ON CONFLICT (did) DO NOTHING`,
-		did, name, orgID,
-	)
-	return err
-}
-
-// AddAgentToToolList records that agentDID has contacted tool toolDID, adding
-// it to the tool's agents_list if not already present. Done as a single
-// atomic UPDATE (cast the TEXT column to jsonb, append, de-dupe, cast back)
-// rather than read-modify-write in Go, since multiple intents touching the
-// same tool concurrently would otherwise race and drop updates.
-func (d *DB) AddAgentToToolList(toolDID, agentDID string) error {
-	_, err := d.conn.Exec(`
-		UPDATE new_tools
-		SET agents_list = (
-			SELECT COALESCE(jsonb_agg(DISTINCT elem), '[]'::jsonb)::text
-			FROM jsonb_array_elements_text(
-				COALESCE(NULLIF(agents_list, '')::jsonb, '[]'::jsonb) || to_jsonb($2::text)
-			) AS elem
-		)
-		WHERE did = $1`,
-		toolDID, agentDID,
-	)
-	return err
-}
-
-// GetToolAgentsList returns the tool's name and its de-duplicated list of
-// contacted agent DIDs (agents_list), scoped to orgID.
-func (d *DB) GetToolAgentsList(toolDID, orgID string) (name string, agents []string, err error) {
-	var agentsJSON string
-	err = d.conn.QueryRow(
-		`SELECT name, COALESCE(agents_list, '[]') FROM new_tools WHERE did = $1 AND organization_id = $2`,
-		toolDID, orgID,
-	).Scan(&name, &agentsJSON)
-	if err != nil {
-		return "", nil, err
-	}
-	_ = json.Unmarshal([]byte(agentsJSON), &agents)
-	return name, agents, nil
-}
-
-func (d *DB) CountToolsByOrg(orgID string) (int, error) {
-	var total int
-	err := d.conn.QueryRow(`
-		SELECT COUNT(DISTINCT t.did) FROM new_tools t
-		INNER JOIN new_interactions i
-		        ON (i.interacted_to_did = t.did OR i.initiator_did = t.did)
-		       AND i.organization_id = $1`,
-		orgID,
-	).Scan(&total)
-	return total, err
-}
-
-func (d *DB) GetToolsByOrg(orgID string, limit, offset int) ([]*ToolRecord, error) {
-	rows, err := d.conn.Query(`
-		SELECT
-			t.did,
-			t.name,
-			COUNT(i.interaction_id)                                                     AS total_interactions,
-			SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END)                              AS total_threats,
-			COUNT(DISTINCT i.intent_id)                                                 AS total_intents,
-			COUNT(DISTINCT a.did)                                                       AS total_agents,
-			CASE
-				WHEN COUNT(i.interaction_id) = 0 THEN 100.0
-				ELSE ROUND(CAST(
-					(1.0 - SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END) * 1.0
-					/ COUNT(i.interaction_id)) * 100 AS NUMERIC), 2)
-			END                                                                         AS score
-		FROM new_tools t
-		INNER JOIN new_interactions i
-		        ON (i.interacted_to_did = t.did OR i.initiator_did = t.did)
-		       AND i.organization_id = $1
-		LEFT JOIN new_agents a
-		       ON a.did = CASE WHEN i.interacted_to_did = t.did THEN i.initiator_did ELSE i.interacted_to_did END
-		GROUP BY t.did, t.name
-		ORDER BY total_interactions DESC
-		LIMIT $2 OFFSET $3`,
-		orgID, limit, offset,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanToolRows(rows)
-}
-
-func (d *DB) GetToolInfo(toolDID, orgID string) (*ToolRecord, error) {
-	r := &ToolRecord{}
-	err := d.conn.QueryRow(`
-		SELECT
-			t.did,
-			t.name,
-			COUNT(i.interaction_id)                                                     AS total_interactions,
-			SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END)                              AS total_threats,
-			COUNT(DISTINCT i.intent_id)                                                 AS total_intents,
-			COUNT(DISTINCT CASE WHEN a.did IS NOT NULL THEN i.initiator_did END)        AS total_agents,
-			CASE
-				WHEN COUNT(i.interaction_id) = 0 THEN 100.0
-				ELSE ROUND(CAST(
-					(1.0 - SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END) * 1.0
-					/ COUNT(i.interaction_id)) * 100 AS NUMERIC), 2)
-			END                                                                         AS score
-		FROM new_tools t
-		LEFT JOIN new_interactions i ON i.interacted_to_did = t.did AND i.organization_id = $1
-		LEFT JOIN new_agents a ON a.did = i.initiator_did
-		WHERE t.did = $2
-		GROUP BY t.did, t.name`,
-		orgID, toolDID,
-	).Scan(&r.DID, &r.Name, &r.TotalInteractions, &r.TotalThreats, &r.TotalIntents, &r.TotalAgents, &r.Score)
-	if err != nil {
-		return nil, err
-	}
-	return r, nil
-}
-
-// CountInteractionsByTool counts the tool's interactions in both directions
-// (called by an agent, or responding as initiator), matching the
-// totalInteractions that GetToolByNameOrDID and GetToolsByOrg report.
-func (d *DB) CountInteractionsByTool(toolDID, orgID string) (int, error) {
+// CountInteractionsByTool counts the interactions linked to the tool. The list
+// it pages returns every stored copy of a request, so this can be more than the
+// tool's TotalInteractions (see "Counting" in hopid.go).
+func (d *DB) CountInteractionsByTool(keyHash, orgID string) (int, error) {
 	var total int
 	err := d.conn.QueryRow(`
 		SELECT COUNT(*) FROM new_interactions
-		WHERE (interacted_to_did = $1 OR initiator_did = $1) AND organization_id = $2`,
-		toolDID, orgID,
+		WHERE tool_keys @> ARRAY[$1::text] AND organization_id = $2`,
+		keyHash, orgID,
 	).Scan(&total)
 	return total, err
 }
 
-func (d *DB) GetInteractionsByTool(toolDID, orgID string, limit, offset int) ([]*InteractionRecord, error) {
+func (d *DB) GetInteractionsByTool(keyHash, orgID string, limit, offset int) ([]*InteractionRecord, error) {
 	rows, err := d.conn.Query(`
 		SELECT interaction_id,
 		       initiator_did, COALESCE(initiator_name, ''),
@@ -2865,28 +2417,16 @@ func (d *DB) GetInteractionsByTool(toolDID, orgID string, limit, offset int) ([]
 		       COALESCE(type, ''), COALESCE(direction, ''), threat, intent_id, time, COALESCE(message, ''),
 		       COALESCE(signature, ''), COALESCE(threat_id, ''), warning_codes
 		FROM new_interactions
-		WHERE (interacted_to_did = $1 OR initiator_did = $1) AND organization_id = $2
+		WHERE tool_keys @> ARRAY[$1::text] AND organization_id = $2
 		ORDER BY time DESC
 		LIMIT $3 OFFSET $4`,
-		toolDID, orgID, limit, offset,
+		keyHash, orgID, limit, offset,
 	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	return scanInteractionNewRows(rows)
-}
-
-func scanToolRows(rows *sql.Rows) ([]*ToolRecord, error) {
-	var result []*ToolRecord
-	for rows.Next() {
-		r := &ToolRecord{}
-		if err := rows.Scan(&r.DID, &r.Name, &r.TotalInteractions, &r.TotalThreats, &r.TotalIntents, &r.TotalAgents, &r.Score); err != nil {
-			return nil, err
-		}
-		result = append(result, r)
-	}
-	return result, nil
 }
 
 func (d *DB) UpdateUserPassword(email, passwordHash string) error {
@@ -2944,8 +2484,8 @@ func (d *DB) GetInteractionSeries(orgID, rangeParam string) ([]InteractionSeries
 		query = `
 			SELECT
 				CAST(FLOOR(EXTRACT(EPOCH FROM ($1::timestamptz - time)) / 86400) AS INT) AS bucket,
-				SUM(CASE WHEN threat = 0 THEN 1 ELSE 0 END),
-				SUM(CASE WHEN threat = 1 THEN 1 ELSE 0 END)
+				COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) FILTER (WHERE threat = 0),
+				COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) FILTER (WHERE threat = 1)
 			FROM new_interactions
 			WHERE organization_id = $2
 			  AND time >= $1::timestamptz - INTERVAL '7 days'
@@ -2958,8 +2498,8 @@ func (d *DB) GetInteractionSeries(orgID, rangeParam string) ([]InteractionSeries
 		query = `
 			SELECT
 				CAST(FLOOR(EXTRACT(EPOCH FROM ($1::timestamptz - time)) / 3600) AS INT) AS bucket,
-				SUM(CASE WHEN threat = 0 THEN 1 ELSE 0 END),
-				SUM(CASE WHEN threat = 1 THEN 1 ELSE 0 END)
+				COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) FILTER (WHERE threat = 0),
+				COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) FILTER (WHERE threat = 1)
 			FROM new_interactions
 			WHERE organization_id = $2
 			  AND time >= $1::timestamptz - INTERVAL '24 hours'
@@ -2991,7 +2531,7 @@ func (d *DB) GetInteractionSeries(orgID, rangeParam string) ([]InteractionSeries
 
 type AgentsAppsMetrics struct {
 	TopAgents         []*AgentVolumeRecord
-	TopApps           []*ToolRecord
+	TopApps           []*ToolVolume
 	TotalInteractions int
 	TotalThreats      int
 	TotalAgents       int
@@ -3014,16 +2554,18 @@ func (d *DB) GetAgentsAppsMetrics(orgID string) (*AgentsAppsMetrics, error) {
 	if err != nil {
 		return nil, err
 	}
-	out.TopApps = appRows
+	for _, t := range appRows {
+		out.TopApps = append(out.TopApps, &ToolVolume{Name: t.Name, TotalInteractions: t.TotalInteractions, TotalThreats: len(t.Incidents)})
+	}
 
 	// Aggregate counts.
 	if err := d.conn.QueryRow(
-		`SELECT COUNT(*) FROM new_interactions WHERE organization_id = $1`, orgID,
+		`SELECT COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) FROM new_interactions WHERE organization_id = $1`, orgID,
 	).Scan(&out.TotalInteractions); err != nil {
 		return nil, err
 	}
 	if err := d.conn.QueryRow(
-		`SELECT COUNT(*) FROM new_interactions WHERE organization_id = $1 AND threat = 1`, orgID,
+		`SELECT COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) FROM new_interactions WHERE organization_id = $1 AND threat = 1`, orgID,
 	).Scan(&out.TotalThreats); err != nil {
 		return nil, err
 	}
@@ -3033,9 +2575,9 @@ func (d *DB) GetAgentsAppsMetrics(orgID string) (*AgentsAppsMetrics, error) {
 		return nil, err
 	}
 	if err := d.conn.QueryRow(
-		`SELECT COUNT(DISTINCT t.did) FROM new_tools t
+		`SELECT COUNT(DISTINCT t.key_hash) FROM new_tools t
 		 INNER JOIN new_interactions i
-		         ON (i.interacted_to_did = t.did OR i.initiator_did = t.did)
+		         ON i.tool_keys @> ARRAY[t.key_hash]
 		        AND i.organization_id = $1`,
 		orgID,
 	).Scan(&out.TotalApps); err != nil {
@@ -3053,8 +2595,8 @@ func (d *DB) GetAgentsAppsMetrics(orgID string) (*AgentsAppsMetrics, error) {
 		), 100.0)
 		FROM (
 			SELECT
-				COUNT(i.interaction_id)                        AS total_interactions,
-				SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END) AS total_threats
+				COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) AS total_interactions,
+				COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) FILTER (WHERE i.threat = 1) AS total_threats
 			FROM new_agents a
 			LEFT JOIN new_interactions i
 			       ON i.initiator_did = a.did AND i.organization_id = $1
@@ -3091,7 +2633,7 @@ func (d *DB) GetAgentsAppsMetricsByUser(userDID, orgID string) (*AgentsAppsMetri
 	out.TopApps = appRows
 
 	if err := d.conn.QueryRow(userScopeIntentsCTE+`
-		SELECT COUNT(*) FROM new_interactions i
+		SELECT COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) FROM new_interactions i
 		WHERE i.organization_id = $2
 		  AND (
 		      i.initiator_did IN (SELECT user_did_set($1))
@@ -3103,7 +2645,7 @@ func (d *DB) GetAgentsAppsMetricsByUser(userDID, orgID string) (*AgentsAppsMetri
 		return nil, err
 	}
 	if err := d.conn.QueryRow(userScopeIntentsCTE+`
-		SELECT COUNT(*) FROM new_interactions i
+		SELECT COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) FROM new_interactions i
 		WHERE i.organization_id = $2 AND i.threat = 1
 		  AND (
 		      i.initiator_did IN (SELECT user_did_set($1))
@@ -3120,9 +2662,9 @@ func (d *DB) GetAgentsAppsMetricsByUser(userDID, orgID string) (*AgentsAppsMetri
 		return nil, err
 	}
 	if err := d.conn.QueryRow(userScopeIntentsCTE+`
-		SELECT COUNT(DISTINCT t.did) FROM new_tools t
+		SELECT COUNT(DISTINCT t.key_hash) FROM new_tools t
 		INNER JOIN new_interactions i
-		        ON (i.interacted_to_did = t.did OR i.initiator_did = t.did)
+		        ON i.tool_keys @> ARRAY[t.key_hash]
 		       AND i.organization_id = $2
 		WHERE (
 		    i.initiator_did IN (SELECT user_did_set($1))
@@ -3144,8 +2686,8 @@ func (d *DB) GetAgentsAppsMetricsByUser(userDID, orgID string) (*AgentsAppsMetri
 		), 100.0)
 		FROM (
 			SELECT
-				COUNT(i.interaction_id)                        AS total_interactions,
-				SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END) AS total_threats
+				COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) AS total_interactions,
+				COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) FILTER (WHERE i.threat = 1) AS total_threats
 			FROM new_agents a
 			LEFT JOIN new_interactions i
 			       ON i.initiator_did = a.did AND i.organization_id = $2
@@ -3163,34 +2705,22 @@ func (d *DB) GetAgentsAppsMetricsByUser(userDID, orgID string) (*AgentsAppsMetri
 // getToolsByUser scopes GetToolsByOrg down to just the apps the user (or one
 // of their agents, via user_agents) actually interacted with. Expects
 // userScopeIntentsCTE to already be prefixed onto the query by the caller.
-func (d *DB) getToolsByUser(userDID, orgID string, limit, offset int) ([]*ToolRecord, error) {
+func (d *DB) getToolsByUser(userDID, orgID string, limit, offset int) ([]*ToolVolume, error) {
 	rows, err := d.conn.Query(userScopeIntentsCTE+`
-		SELECT
-			t.did,
-			t.name,
-			COUNT(i.interaction_id)                                                     AS total_interactions,
-			SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END)                              AS total_threats,
-			COUNT(DISTINCT i.intent_id)                                                 AS total_intents,
-			COUNT(DISTINCT a.did)                                                       AS total_agents,
-			CASE
-				WHEN COUNT(i.interaction_id) = 0 THEN 100.0
-				ELSE ROUND(CAST(
-					(1.0 - SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END) * 1.0
-					/ COUNT(i.interaction_id)) * 100 AS NUMERIC), 2)
-			END                                                                         AS score
+		SELECT t.name,
+		       COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) AS total_interactions,
+		       COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) FILTER (WHERE i.threat = 1)
 		FROM new_tools t
 		INNER JOIN new_interactions i
-		        ON (i.interacted_to_did = t.did OR i.initiator_did = t.did)
+		        ON i.tool_keys @> ARRAY[t.key_hash]
 		       AND i.organization_id = $2
-		LEFT JOIN new_agents a
-		       ON a.did = CASE WHEN i.interacted_to_did = t.did THEN i.initiator_did ELSE i.interacted_to_did END
 		WHERE (
 		    i.initiator_did IN (SELECT user_did_set($1))
 		    OR i.initiator_did IN (SELECT did FROM user_agents)
 		    OR i.interacted_to_did IN (SELECT did FROM user_agents)
 		)
-		GROUP BY t.did, t.name
-		ORDER BY total_interactions DESC
+		GROUP BY t.key_hash
+		ORDER BY total_interactions DESC, t.key_hash
 		LIMIT $3 OFFSET $4`,
 		userDID, orgID, limit, offset,
 	)
@@ -3198,7 +2728,15 @@ func (d *DB) getToolsByUser(userDID, orgID string, limit, offset int) ([]*ToolRe
 		return nil, err
 	}
 	defer rows.Close()
-	return scanToolRows(rows)
+	var out []*ToolVolume
+	for rows.Next() {
+		r := &ToolVolume{}
+		if err := rows.Scan(&r.Name, &r.TotalInteractions, &r.TotalThreats); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 func (d *DB) Search(q, orgID string, scope Scope) (*SearchResults, error) {
@@ -3234,7 +2772,7 @@ func (d *DB) Search(q, orgID string, scope Scope) (*SearchResults, error) {
 
 	// Apps/tools — match name, scoped to org.
 	appRows, err := d.conn.Query(`
-		SELECT did, COALESCE(name,'')
+		SELECT key_hash, name
 		FROM new_tools
 		WHERE organization_id = $1
 		  AND name ILIKE $2
@@ -3308,8 +2846,8 @@ func (d *DB) GetUserDetail(ctx context.Context, email, orgID string) (*UserInfoR
 			COALESCE(u.name, ''),
 			COALESCE(u.created_at, NOW()),
 			(SELECT COUNT(*) FROM json_array_elements_text(COALESCE(u.agent_access_list,'[]')::json)) AS access_agent_count,
-			(SELECT COUNT(*) FROM new_interactions WHERE organization_id = $2 AND initiator_did IN (SELECT user_did_set(u.did))) AS total_interactions,
-			(SELECT COUNT(*) FROM new_interactions WHERE organization_id = $2 AND initiator_did IN (SELECT user_did_set(u.did)) AND threat = 1) AS total_threats,
+			(SELECT COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) FROM new_interactions WHERE organization_id = $2 AND initiator_did IN (SELECT user_did_set(u.did))) AS total_interactions,
+			(SELECT COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) FROM new_interactions WHERE organization_id = $2 AND initiator_did IN (SELECT user_did_set(u.did)) AND threat = 1) AS total_threats,
 			(SELECT COUNT(*) FROM new_intents WHERE organization_id = $2 AND initiator_did IN (SELECT user_did_set(u.did))) AS total_intents,
 			(SELECT COUNT(DISTINCT a.did) FROM new_agents a
 			 WHERE a.organization_id = $2
@@ -3370,8 +2908,8 @@ func (d *DB) GetAdminDetail(adminDID string) (*UserInfoRecord, error) {
 			COALESCE((SELECT email FROM admin_rows WHERE did = $1), ''),
 			COALESCE((SELECT name FROM admin_rows WHERE did = $1), ''),
 			(SELECT MIN(created_at) FROM admin_rows),
-			(SELECT COUNT(*) FROM new_interactions WHERE initiator_did IN (SELECT user_did_set($1))) AS total_interactions,
-			(SELECT COUNT(*) FROM new_interactions WHERE initiator_did IN (SELECT user_did_set($1)) AND threat = 1) AS total_threats,
+			(SELECT COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) FROM new_interactions WHERE initiator_did IN (SELECT user_did_set($1))) AS total_interactions,
+			(SELECT COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) FROM new_interactions WHERE initiator_did IN (SELECT user_did_set($1)) AND threat = 1) AS total_threats,
 			(SELECT COUNT(*) FROM new_intents WHERE initiator_did IN (SELECT user_did_set($1))) AS total_intents,
 			(SELECT COUNT(DISTINCT a.did) FROM new_agents a WHERE `+ownerAgentFilter+`) AS total_agents_owned,
 			(SELECT MAX(i.time) FROM new_interactions i WHERE i.initiator_did IN (SELECT user_did_set($1))) AS last_active
@@ -3408,11 +2946,11 @@ func (d *DB) GetAgentsByOwner(ctx context.Context, userDID, orgID string, limit,
 			a.did,
 			COALESCE(NULLIF(a.name,''), ''),
 			COALESCE(a.created_at, NOW()),
-			COUNT(i.interaction_id) AS total_interactions,
-			SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END) AS total_threats,
-			CASE WHEN COUNT(i.interaction_id) = 0 THEN 100.0
-			     ELSE ROUND(CAST((1.0 - SUM(CASE WHEN i.threat=1 THEN 1 ELSE 0 END)*1.0
-			          / COUNT(i.interaction_id))*100 AS NUMERIC), 2)
+			COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) AS total_interactions,
+			COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) FILTER (WHERE i.threat = 1) AS total_threats,
+			CASE WHEN COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) = 0 THEN 100.0
+			     ELSE ROUND(CAST((1.0 - COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) FILTER (WHERE i.threat = 1)*1.0
+			          / COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)))*100 AS NUMERIC), 2)
 			END AS score
 		FROM new_agents a
 		LEFT JOIN new_interactions i ON i.initiator_did = a.did
@@ -3442,13 +2980,13 @@ func (d *DB) GetAgentsByOwner(ctx context.Context, userDID, orgID string, limit,
 // so every DID the user holds) with the hops that involve them.
 const userAppsFrom = `
 		FROM new_tools t
-		JOIN new_interactions i ON (i.interacted_to_did = t.did OR i.initiator_did = t.did)
-		WHERE t.did <> '' AND ($2 = '' OR i.organization_id = $2)
+		JOIN new_interactions i ON i.tool_keys @> ARRAY[t.key_hash]
+		WHERE ($2 = '' OR i.organization_id = $2)
 		  AND i.intent_id IN (SELECT intent_id FROM user_intents)`
 
 func (d *DB) CountAppsByUser(ctx context.Context, userDID, orgID string) (int, error) {
 	var total int
-	err := d.conn.QueryRowContext(ctx, userScopeIntentsCTE+`SELECT COUNT(DISTINCT t.did)`+userAppsFrom,
+	err := d.conn.QueryRowContext(ctx, userScopeIntentsCTE+`SELECT COUNT(DISTINCT t.key_hash)`+userAppsFrom,
 		userDID, orgID,
 	).Scan(&total)
 	return total, err
@@ -3456,13 +2994,13 @@ func (d *DB) CountAppsByUser(ctx context.Context, userDID, orgID string) (int, e
 
 func (d *DB) GetAppsByUser(ctx context.Context, userDID, orgID string, limit, offset int) ([]*UserAppRecord, error) {
 	rows, err := d.conn.QueryContext(ctx, userScopeIntentsCTE+`
-		SELECT t.did, COALESCE(t.name, ''),
-		       COUNT(i.interaction_id) AS total_interactions,
-		       SUM(CASE WHEN i.threat = 1 THEN 1 ELSE 0 END),
+		SELECT t.key_hash, t.name,
+		       COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) AS total_interactions,
+		       COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) FILTER (WHERE i.threat = 1),
 		       COUNT(DISTINCT i.intent_id),
 		       MAX(i.time)`+userAppsFrom+`
-		GROUP BY t.did, t.name
-		ORDER BY total_interactions DESC, t.did
+		GROUP BY t.key_hash
+		ORDER BY total_interactions DESC, t.key_hash
 		LIMIT $3 OFFSET $4`,
 		userDID, orgID, limit, offset,
 	)
@@ -3620,8 +3158,8 @@ func (d *DB) GetTopThreatsByUser(userDID, orgID string) ([]*TopThreatRecord, err
 // and GetTopThreatsByUser. prefix (e.g. a WITH clause) goes before the query
 // and filter is appended to its WHERE; args are their placeholders' values.
 //
-// Counted off new_interactions (one row per deduplicated interaction) rather
-// than raw COUNT(*) on threats — the threats table can carry duplicate rows
+// Counted off new_interactions, each request once (see "Counting" in
+// hopid.go), rather than raw COUNT(*) on threats — the threats table can carry duplicate rows
 // per interaction (see StoreThreat/idx-drift), which previously inflated
 // this total past what home-metrics/threats-list report.
 //
@@ -3634,7 +3172,7 @@ func (d *DB) GetTopThreatsByUser(userDID, orgID string) ([]*TopThreatRecord, err
 // UnknownThreatCode bucket with an empty title, which the handler fills in.
 func (d *DB) topThreats(prefix, filter string, args ...any) ([]*TopThreatRecord, error) {
 	rows, err := d.conn.Query(prefix+`
-		SELECT COALESCE(tc.code, -1), COALESCE(tc.title, ''), COALESCE(tc.severity, ''), COUNT(*) AS cnt
+		SELECT COALESCE(tc.code, -1), COALESCE(tc.title, ''), COALESCE(tc.severity, ''), COUNT(DISTINCT COALESCE(NULLIF(ni.signature, ''), ni.interaction_id)) AS cnt
 		FROM new_interactions ni
 		LEFT JOIN threats t ON t.id = ni.threat_id
 		LEFT JOIN threat_codes tc ON tc.code = t.threat_code
@@ -3752,12 +3290,19 @@ func (d *DB) GetThreatByID(id string) (*ThreatRecord, error) {
 	return r, nil
 }
 
-func (d *DB) StoreThreat(id, intentID, interactionID string, threatCode int, message string, t time.Time) error {
-	_, err := d.conn.Exec(`
+// StoreThreat writes a threat row in the intent's transaction, so it commits
+// or rolls back with the interactions that point to it. A row with this id
+// already there (the same envelope in an earlier txn of the intent) is kept.
+//
+// It must run under the intent's lock: a rollback of another branch deletes
+// threat rows no interaction points to, and could otherwise delete this one
+// between this txn finding it and its interactions pointing to it.
+func (t *IntentTx) StoreThreat(id, intentID, interactionID string, threatCode int, message string, at time.Time) error {
+	_, err := t.tx.Exec(`
 		INSERT INTO threats (id, intent_id, interaction_id, time, threat_code, message)
 		VALUES ($1, $2, $3, $4, $5, $6)
 		ON CONFLICT (id) DO NOTHING`,
-		id, intentID, interactionID, t, threatCode, message,
+		id, intentID, interactionID, at, threatCode, message,
 	)
 	return err
 }
@@ -3807,6 +3352,16 @@ type AuthEvidenceRecord struct {
 	// When the observer saw this, as seconds since 1970.
 	// Nil when the record did not carry a time; the database then uses its own.
 	ObservedAt *float64
+
+	// The intent the observer says the request ran under. Not verified: see
+	// GetAuthEvidenceByIntent for how a record is tied to an intent.
+	IntentID string
+	// Checks the observer ran on the request (grade, cbac, safelist, ...).
+	Checks []AuthCheck
+	// res_info: the API / MCP gateway or server that saw the request, and the
+	// hash of its gateway API key.
+	ResName    string
+	ResKeyHash string
 }
 
 // StoreAuthEvidence saves one record.
@@ -4251,9 +3806,10 @@ type CredentialActor struct {
 // interaction it was observed on and that interaction's intent; and actors:
 // the type of every actor in uses.
 //
-// The actor is whoever presented the credential. At server_out that is the
-// server answering the hop (interacted_to), calling its own backend; at every
-// other source it is the hop's initiator. Evidence whose interaction has not
+// The actor is whoever presented the credential. At server_out that is the tool
+// calling its own backend (its key_hash, from res_info), or the hop's receiver
+// when the evidence names no tool; at every other source it is the hop's
+// initiator. Evidence whose interaction has not
 // landed yet counts as a request with no intent and no actor.
 //
 // initiator_did is the user who started the intent the use belongs to. That
@@ -4276,8 +3832,12 @@ const credentialUsesHead = `
 		       COALESCE(e.destination, '') AS destination,
 		       COALESCE(e.observed_at, i.time) AS used_at,
 		       NULLIF(i.intent_id, '') AS intent_id,
-		       NULLIF(CASE WHEN e.source = 'server_out' THEN i.interacted_to_did ELSE i.initiator_did END, '') AS actor_did,
-		       CASE WHEN e.source = 'server_out' THEN i.interacted_to_name ELSE i.initiator_name END AS actor_name,
+		       NULLIF(CASE WHEN e.source <> 'server_out' THEN i.initiator_did
+		                   WHEN e.res_key_hash <> '' THEN e.res_key_hash
+		                   ELSE i.interacted_to_did END, '') AS actor_did,
+		       CASE WHEN e.source <> 'server_out' THEN i.initiator_name
+		            WHEN e.res_key_hash <> '' THEN e.res_name
+		            ELSE i.interacted_to_name END AS actor_name,
 		       NULLIF(ni.initiator_did, '') AS initiator_did,
 		       ni.initiator_name AS initiator_name
 		FROM auth_evidence e
@@ -4289,7 +3849,7 @@ const credentialUsesTail = `
 	), actors AS (
 		SELECT DISTINCT actor_did AS did,
 		       CASE WHEN EXISTS (SELECT 1 FROM new_agents a WHERE a.did = actor_did) THEN 'agent'
-		            WHEN EXISTS (SELECT 1 FROM new_tools t WHERE t.did = actor_did) THEN 'tool'
+		            WHEN EXISTS (SELECT 1 FROM new_tools t WHERE t.key_hash = actor_did) THEN 'tool'
 		            WHEN EXISTS (SELECT 1 FROM user_dids ud WHERE ud.dids @> ARRAY[actor_did])
 		              OR EXISTS (SELECT 1 FROM new_org_users o WHERE o.did = actor_did) THEN 'user'
 		            ELSE 'unknown' END AS type
@@ -4681,15 +4241,24 @@ func (d *DB) serverOutEvidence(query string, args ...any) ([]*AuthEvidenceRecord
 }
 
 func (d *DB) StoreAuthEvidence(r *AuthEvidenceRecord, orgID string) (inserted bool, err error) {
+	checks := []byte("[]")
+	if len(r.Checks) > 0 {
+		if checks, err = json.Marshal(r.Checks); err != nil {
+			return false, fmt.Errorf("encode checks: %w", err)
+		}
+	}
 	res, err := d.conn.Exec(`
 		INSERT INTO auth_evidence
 		  (request_id, source, run_id, auth_method, credential_id, identity_id, identity_name,
-		   auth_status, key_version, destination, organization_id, observed_at)
+		   auth_status, key_version, destination, organization_id, observed_at,
+		   intent_id, checks, res_name, res_key_hash)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-		        COALESCE(to_timestamp($12), NOW()))
+		        COALESCE(to_timestamp($12), NOW()),
+		        $13, $14::jsonb, $15, $16)
 		ON CONFLICT (request_id, source, destination) DO NOTHING`,
 		r.RequestID, r.Source, r.RunID, r.AuthMethod, r.CredentialID, r.IdentityID, r.IdentityName,
 		r.AuthStatus, r.KeyVersion, r.Destination, orgID, r.ObservedAt,
+		r.IntentID, string(checks), r.ResName, r.ResKeyHash,
 	)
 	if err != nil {
 		return false, err
@@ -4713,7 +4282,8 @@ func (d *DB) GetAuthEvidenceByIntent(intentID string) (map[string][]*AuthEvidenc
 		SELECT DISTINCT e.request_id, e.source, COALESCE(e.run_id, ''),
 		       COALESCE(e.auth_method, ''), COALESCE(e.credential_id, ''), e.identity_id, e.identity_name,
 		       COALESCE(e.auth_status, ''), COALESCE(e.key_version, ''), COALESCE(e.destination, ''),
-		       EXTRACT(EPOCH FROM e.observed_at)::float8
+		       EXTRACT(EPOCH FROM e.observed_at)::float8,
+		       e.intent_id, e.checks, e.res_name, e.res_key_hash
 		FROM auth_evidence e
 		JOIN new_interactions i
 		  ON i.signature = e.request_id
@@ -4729,9 +4299,14 @@ func (d *DB) GetAuthEvidenceByIntent(intentID string) (map[string][]*AuthEvidenc
 	out := map[string][]*AuthEvidenceRecord{}
 	for rows.Next() {
 		r := &AuthEvidenceRecord{}
+		var checks []byte
 		if err := rows.Scan(&r.RequestID, &r.Source, &r.RunID, &r.AuthMethod,
-			&r.CredentialID, &r.IdentityID, &r.IdentityName, &r.AuthStatus, &r.KeyVersion, &r.Destination, &r.ObservedAt); err != nil {
+			&r.CredentialID, &r.IdentityID, &r.IdentityName, &r.AuthStatus, &r.KeyVersion, &r.Destination, &r.ObservedAt,
+			&r.IntentID, &checks, &r.ResName, &r.ResKeyHash); err != nil {
 			return nil, err
+		}
+		if err := json.Unmarshal(checks, &r.Checks); err != nil {
+			return nil, fmt.Errorf("decode checks of request %s: %w", r.RequestID, err)
 		}
 		out[r.RequestID] = append(out[r.RequestID], r)
 	}

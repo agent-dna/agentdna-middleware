@@ -4,6 +4,7 @@ import (
 	"log"
 	"math"
 	"sort"
+	"strconv"
 	"time"
 
 	"agentdna-ratelimit-auth/db"
@@ -83,15 +84,14 @@ type hopRef struct {
 	InteractionID string
 	Signature     string
 
-	// Where the hop sits in the run, filled by interactionOrder. Position is
-	// 1-based depth (a branch hop's fork position plus its offset, minus one);
-	// Branch is "" on the trunk, else the branch letter.
+	// Where the hop sits in the run, filled by interactionOrder: Branch is the
+	// txn's branch number and Position the hop's 1-based place in it. Both are
+	// empty for ids of another shape.
 	Position int
 	Branch   string
 
-	parsed bool
-	anchor int // trunk n, or fork position for a branch hop
-	offset int
+	parsed   bool
+	branchNo int
 }
 
 // evidenceForHop collapses every record for one request into a single view.
@@ -238,32 +238,21 @@ func analyseContinuity(order []hopRef, evidence map[string]HopEvidence) Continui
 	return result
 }
 
-// interactionOrder returns a run's hops in the order the chain walk created
-// them, using the middleware's own interaction_id scheme (see parseHopID):
+// interactionOrder returns a run's hops branch by branch, each in chain order,
+// using the middleware's interaction_id scheme <intentID>-<branch>.<n> (see
+// db.HopID). Sorting the ids as text would give 1.1, 1.10, 1.2.
 //
-//	trunk hop   <intentID>-<n>
-//	branch hop  <intentID>-<forkPos>-<letter>-<offset>
-//
-// Trunk hops come first by n. A fork's branches follow at their fork position,
-// each branch kept together (a-1, a-2, ..., then b-1, ...), so every branch
-// reads as one path. Sorting the ids as text would give 1, 10, 11, 2, and
-// taking only the last number would put every branch's first hop at 1.
-//
-// Ids that match neither shape (rows from before this scheme) go last, in the
-// order they were given, which is time order from GetInteractionsByIntent.
+// Ids of any other shape (rows from before this scheme) go last, in the order
+// they were given, which is time order from GetInteractionsByIntent.
 func interactionOrder(interactions []*db.InteractionRecord) []hopRef {
 	refs := make([]hopRef, 0, len(interactions))
 	for _, i := range interactions {
 		ref := hopRef{InteractionID: i.InteractionID, Signature: i.Signature}
-		if p, ok := parseHopID(i.IntentID, i.InteractionID); ok {
+		if b, n, ok := db.ParseHopID(i.IntentID, i.InteractionID); ok {
 			ref.parsed = true
-			ref.anchor = p.n
-			ref.Position = p.n
-			if p.kind == hopKindBranch {
-				ref.Branch = p.letter
-				ref.offset = p.offset
-				ref.Position = p.n + p.offset - 1
-			}
+			ref.branchNo = b
+			ref.Branch = strconv.Itoa(b)
+			ref.Position = n
 		}
 		refs = append(refs, ref)
 	}
@@ -275,14 +264,10 @@ func interactionOrder(interactions []*db.InteractionRecord) []hopRef {
 		if !ra.parsed {
 			return false
 		}
-		if ra.anchor != rb.anchor {
-			return ra.anchor < rb.anchor
+		if ra.branchNo != rb.branchNo {
+			return ra.branchNo < rb.branchNo
 		}
-		// At the same position the trunk hop ("") sorts before any branch.
-		if ra.Branch != rb.Branch {
-			return ra.Branch < rb.Branch
-		}
-		return ra.offset < rb.offset
+		return ra.Position < rb.Position
 	})
 	return refs
 }
@@ -300,6 +285,10 @@ type AuthEvidenceEntry struct {
 	AuthStatus   string  `json:"authStatus"`
 	KeyVersion   string  `json:"keyVersion"`
 	ObservedAt   string  `json:"observedAt"`
+
+	IntentID string           `json:"intentID"`
+	Checks   []AuthCheckEntry `json:"checks"`
+	ResInfo  ResInfoEntry     `json:"resInfo"`
 }
 
 // authEvidenceEntries returns every row recorded for one request, sorted by
@@ -324,6 +313,9 @@ func authEvidenceEntries(records []*db.AuthEvidenceRecord) []AuthEvidenceEntry {
 			AuthStatus:   r.AuthStatus,
 			KeyVersion:   r.KeyVersion,
 			ObservedAt:   observedAt,
+			IntentID:     r.IntentID,
+			Checks:       authCheckEntries(r.Checks),
+			ResInfo:      ResInfoEntry{Name: r.ResName, KeyHash: r.ResKeyHash},
 		})
 	}
 	sort.SliceStable(out, func(a, b int) bool {

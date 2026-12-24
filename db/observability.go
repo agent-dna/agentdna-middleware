@@ -23,17 +23,19 @@ type ObsHop struct {
 }
 
 // GetObservabilityHops returns every interaction for the org within the given
-// time window. Unless allIntents (the admin view), results are restricted to
+// time window. One that reached a tool goes to that tool's key_hash: tools
+// don't sign, so the stored receiver is whoever signed next. Unless allIntents (the admin view), results are restricted to
 // the intents any of scopeDIDs may see (user_intent_ids, which expands each
 // DID to its user's other DIDs) — with no real DID among them, nothing, never
 // the whole org.
 func (d *DB) GetObservabilityHops(orgID string, since time.Time, allIntents bool, scopeDIDs []string) ([]*ObsHop, error) {
 	query := `
-		SELECT ni.intent_id, ni.initiator_did, ni.interacted_to_did, ni.time, ni.threat,
+		SELECT ni.intent_id, ni.initiator_did, COALESCE(tool.key_hash, ni.interacted_to_did), ni.time, ni.threat,
 		       COALESCE(t.threat_code, 0), COALESCE(tc.title, '')
 		FROM new_interactions ni
 		LEFT JOIN threats t ON t.id = ni.threat_id
 		LEFT JOIN threat_codes tc ON tc.code = t.threat_code
+		LEFT JOIN LATERAL unnest(ni.tool_keys) AS tool(key_hash) ON TRUE
 		WHERE ni.time >= $1`
 	args := []any{since}
 	if !allIntents {
@@ -122,7 +124,7 @@ type ObsApp struct {
 
 func (d *DB) GetOrgAppRegistry(orgID string) (map[string]*ObsApp, error) {
 	rows, err := d.conn.Query(
-		`SELECT did, COALESCE(name,'') FROM new_tools`,
+		`SELECT key_hash, name FROM new_tools`,
 	)
 	if err != nil {
 		return nil, err

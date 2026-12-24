@@ -1,0 +1,83 @@
+package handler
+
+import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"log"
+	"net/http"
+	"os"
+	"strings"
+
+	"github.com/gin-gonic/gin"
+)
+
+// adminServiceKeyHeader carries ADMIN_SERVICE_KEY, the secret shared by the
+// AgentDNA gateway and this middleware. It is not SERVICE_API_KEY, which this
+// middleware sends to the admin server.
+const adminServiceKeyHeader = "X-Admin-Service-Key"
+
+// adminServiceKeyFromEnv reads ADMIN_SERVICE_KEY. Without it no service can
+// register.
+func adminServiceKeyFromEnv() string {
+	key := strings.TrimSpace(os.Getenv("ADMIN_SERVICE_KEY"))
+	if key == "" {
+		log.Printf("[config] WARNING ADMIN_SERVICE_KEY is not set — /core/v1/register-admin-service will refuse every call, and /core/v1/admin/safelist will accept only X-API-Key")
+	}
+	return key
+}
+
+// validAdminServiceKey reports whether the request carries ADMIN_SERVICE_KEY.
+// Always false when that is not set.
+func (h *Handler) validAdminServiceKey(c *gin.Context) bool {
+	if h.adminServiceKey == "" {
+		return false
+	}
+	// Hashed so the comparison takes the same time for any length.
+	got, want := sha256.Sum256([]byte(c.GetHeader(adminServiceKeyHeader))), sha256.Sum256([]byte(h.adminServiceKey))
+	return subtle.ConstantTimeCompare(got[:], want[:]) == 1
+}
+
+// RegisterAdminService registers the AgentDNA gateway service by name and DID.
+// Repeating a call is safe; a new name replaces the old one.
+// POST /core/v1/register-admin-service
+// Header: X-Admin-Service-Key: <ADMIN_SERVICE_KEY>
+// Body:   {"name": "...", "did": "..."}
+func (h *Handler) RegisterAdminService(c *gin.Context) {
+	if h.adminServiceKey == "" {
+		log.Printf("[RegisterAdminService] refused: ADMIN_SERVICE_KEY is not set")
+		c.JSON(http.StatusServiceUnavailable, Response{Status: false, Message: "admin service registration is not configured"})
+		return
+	}
+	if !h.validAdminServiceKey(c) {
+		log.Printf("[RegisterAdminService] refused: missing or wrong %s ip=%s", adminServiceKeyHeader, c.ClientIP())
+		c.JSON(http.StatusUnauthorized, Response{Status: false, Message: "invalid or missing " + adminServiceKeyHeader})
+		return
+	}
+
+	var req struct {
+		Name string `json:"name"`
+		DID  string `json:"did"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, Response{Status: false, Message: "invalid request body"})
+		return
+	}
+	req.Name, req.DID = strings.TrimSpace(req.Name), strings.TrimSpace(req.DID)
+	if req.Name == "" || req.DID == "" {
+		c.JSON(http.StatusBadRequest, Response{Status: false, Message: "name and did are required"})
+		return
+	}
+
+	created, err := h.db.StoreAdminService(req.DID, req.Name, h.orgID)
+	if err != nil {
+		log.Printf("[RegisterAdminService] store failed did=%q name=%q err=%v", req.DID, req.Name, err)
+		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: "failed to register admin service"})
+		return
+	}
+	log.Printf("[RegisterAdminService] registered did=%q name=%q new=%t", req.DID, req.Name, created)
+	msg := "admin service registered"
+	if !created {
+		msg = "admin service already registered, details updated"
+	}
+	c.JSON(http.StatusOK, Response{Status: true, Message: msg, Data: gin.H{"name": req.Name, "did": req.DID}})
+}

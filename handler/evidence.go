@@ -31,6 +31,15 @@ type authEvidenceInput struct {
 	// Seconds since 1970, from the observer's own clock. A pointer so a
 	// record that leaves it out is stored with the database's time instead.
 	ObservedAt *float64 `json:"observed_at"`
+
+	// The intent the request ran under, as the observer knows it.
+	IntentID string         `json:"intent_id"`
+	Checks   []db.AuthCheck `json:"checks"`
+	// The API / MCP gateway or server that saw the request.
+	ResInfo *struct {
+		Name    string `json:"name"`
+		KeyHash string `json:"key_hash"`
+	} `json:"res_info"`
 }
 
 // StoreAuthEvidence takes authentication evidence from an observation point.
@@ -79,6 +88,8 @@ func (h *Handler) StoreAuthEvidence(c *gin.Context) {
 		log.Printf("[auth-evidence] store: record[%d] request_id=%q source=%q run_id=%q auth_method=%q credential_id=%q identity_id=%s identity_name=%s auth_status=%q key_version=%q destination=%q observed_at=%s",
 			idx, in.RequestID, in.Source, in.RunID, in.AuthMethod, in.CredentialID, logStrPtr(in.IdentityID), logStrPtr(in.IdentityName),
 			in.AuthStatus, in.KeyVersion, in.Destination, logFloatPtr(in.ObservedAt))
+		log.Printf("[auth-evidence] store: record[%d] intent_id=%q checks=%v res_info=%s",
+			idx, in.IntentID, in.Checks, logResInfo(in.ResInfo != nil, in.resName(), in.resKeyHash()))
 		if in.RequestID == "" || in.Source == "" {
 			log.Printf("[auth-evidence] store: record[%d] SKIPPED: request_id and source are required", idx)
 			continue
@@ -95,6 +106,10 @@ func (h *Handler) StoreAuthEvidence(c *gin.Context) {
 			KeyVersion:   in.KeyVersion,
 			Destination:  in.Destination,
 			ObservedAt:   in.ObservedAt,
+			IntentID:     strings.TrimSpace(in.IntentID),
+			Checks:       in.Checks,
+			ResName:      in.resName(),
+			ResKeyHash:   in.resKeyHash(),
 		}
 		inserted, err := h.db.StoreAuthEvidence(record, user.OrgID)
 		switch {
@@ -120,6 +135,8 @@ func (h *Handler) StoreAuthEvidence(c *gin.Context) {
 	// already sees it as flagged (5107).
 	h.flagCredentialsOnRejections(rejectedCreds)
 
+	h.syncTools(storedRequests)
+
 	// Any source, not only server_out: credential rules need every record.
 	// When the interaction has not landed yet this finds nothing, and the
 	// intent-side recompute covers it.
@@ -128,6 +145,15 @@ func (h *Handler) StoreAuthEvidence(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, Response{Status: true, Data: gin.H{"stored": stored}})
+}
+
+// syncTools registers the tools named in these requests' evidence and links
+// them to their interactions (see db.SyncTools). A failure is logged, not
+// returned: the evidence and the interactions are already stored.
+func (h *Handler) syncTools(signatures []string) {
+	if err := h.db.SyncTools(signatures); err != nil {
+		log.Printf("[tools] sync of %d request(s) FAILED: %v", len(signatures), err)
+	}
 }
 
 // recordResourceAccess adds a stored server_out record to resources. When the
@@ -147,6 +173,49 @@ func (h *Handler) recordResourceAccess(idx int, r *db.AuthEvidenceRecord) {
 	}
 }
 
+func (in *authEvidenceInput) resName() string {
+	if in.ResInfo == nil {
+		return ""
+	}
+	return strings.TrimSpace(in.ResInfo.Name)
+}
+
+func (in *authEvidenceInput) resKeyHash() string {
+	if in.ResInfo == nil {
+		return ""
+	}
+	return strings.TrimSpace(in.ResInfo.KeyHash)
+}
+
+func logResInfo(present bool, name, keyHash string) string {
+	if !present {
+		return "<none>"
+	}
+	return fmt.Sprintf("{name=%q key_hash=%q}", name, keyHash)
+}
+
+// AuthCheckEntry is one check the observer ran on a request, as the API
+// returns it.
+type AuthCheckEntry struct {
+	CheckType string `json:"checkType"`
+	Status    string `json:"status"`
+	Message   string `json:"message"`
+}
+
+// ResInfoEntry is the API / MCP gateway or server that saw a request.
+type ResInfoEntry struct {
+	Name    string `json:"name"`
+	KeyHash string `json:"keyHash"`
+}
+
+func authCheckEntries(checks []db.AuthCheck) []AuthCheckEntry {
+	out := make([]AuthCheckEntry, 0, len(checks))
+	for _, c := range checks {
+		out = append(out, AuthCheckEntry{CheckType: c.CheckType, Status: c.Status, Message: c.Message})
+	}
+	return out
+}
+
 // authEvidenceRow is one stored auth_evidence row as the dashboard sees it.
 type authEvidenceRow struct {
 	RequestID    string     `json:"requestID"`
@@ -160,14 +229,18 @@ type authEvidenceRow struct {
 	KeyVersion   string     `json:"keyVersion"`
 	Destination  string     `json:"destination"`
 	ObservedAt   *time.Time `json:"observedAt"`
+
+	IntentID string           `json:"intentID"`
+	Checks   []AuthCheckEntry `json:"checks"`
+	ResInfo  ResInfoEntry     `json:"resInfo"`
 }
 
 // interactionAuthEvidence is one interaction of the intent with the evidence
 // rows whose request_id matches its signature.
 type interactionAuthEvidence struct {
-	// Position is the hop's depth in the run and Branch its branch letter
-	// ("" on the trunk), so two branches can share a Position. The order of
-	// the list itself is the walk order (see interactionOrder).
+	// Branch is the txn's branch number ("1", "2", ...) and Position the hop's
+	// place in that branch, so two branches can share a Position. The order of
+	// the list itself is branch by branch (see interactionOrder).
 	Position      int               `json:"position"`
 	Branch        string            `json:"branch"`
 	InteractionID string            `json:"interactionID"`
@@ -214,6 +287,9 @@ func buildIntentAuthEvidence(
 				AuthStatus:   r.AuthStatus,
 				KeyVersion:   r.KeyVersion,
 				Destination:  r.Destination,
+				IntentID:     r.IntentID,
+				Checks:       authCheckEntries(r.Checks),
+				ResInfo:      ResInfoEntry{Name: r.ResName, KeyHash: r.ResKeyHash},
 			}
 			if r.ObservedAt != nil {
 				t := time.UnixMicro(int64(*r.ObservedAt * 1e6)).UTC()

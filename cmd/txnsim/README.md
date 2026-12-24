@@ -20,14 +20,14 @@ go run ./cmd/txnsim -v         # also print notes and middleware log tails
    configuration comes from txnsim: the scratch DB, the fake Rubix node, the
    fake CBAC service and `ORG_ID=txnsim-org`.
 3. Truncates the ingestion tables, then seeds one org user (with two DIDs)
-   and one registered app.
+   and one server that
+   signs replies (registered as an agent).
 4. Runs each scenario. After every scenario it checks **invariants** on each
    intent the scenario touched:
    - `interaction_ids` matches the stored rows
    - no orphan rows or orphan threats
-   - every pending branch points at rows that exist
-   - hop ids follow the trunk/branch scheme: contiguous, with a fork only
-     after its shared prefix
+   - every pending txn points at rows that exist
+   - hop ids are `<intent>-N`
 5. Prints PASS / WARN / FAIL per scenario and writes `txnsim-out/report.json`.
 
 The fake node answers according to an `X-Sim-Rubix` request header, which the
@@ -56,7 +56,7 @@ app database:
 | Status | Meaning |
 |---|---|
 | PASS | Behaviour and invariants are as expected |
-| WARN | Works, but behaviour is questionable or a product decision (e.g. growing chains stored as branches); `-strict` turns these into failures |
+| WARN | Works, but behaviour is questionable or a product decision; `-strict` turns these into failures |
 | FAIL | Wrong or inconsistent data: a bug |
 
 Exit codes: `0` all passed (warnings allowed unless `-strict`), `1` at least

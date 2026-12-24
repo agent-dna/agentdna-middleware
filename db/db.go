@@ -125,7 +125,7 @@ type IntentRecord struct {
 	InteractionsCount  int
 	AgentsCount        int
 	ToolsCount         int
-	Apps               IntentApps // distinct new_tools entries the intent called; same set ToolsCount counts
+	Apps               IntentApps // the tools the intent called (did is the key_hash); same set ToolsCount counts
 	ThreatCount        int
 	FirstInteractionAt *time.Time
 	LastInteractionAt  *time.Time
@@ -133,7 +133,8 @@ type IntentRecord struct {
 	Title              string
 }
 
-// IntentApp is one app (new_tools row) an intent called.
+// IntentApp is one tool (new_tools row) an intent called. DID holds its
+// key_hash: the field predates tools losing their DID.
 type IntentApp struct {
 	DID  string `json:"did"`
 	Name string `json:"name"`
@@ -166,18 +167,6 @@ func (a IntentApps) DIDs() []string {
 		dids = append(dids, app.DID)
 	}
 	return dids
-}
-
-type ToolRecord struct {
-	DID               string
-	Name              string
-	TotalInteractions int
-	TotalThreats      int
-	TotalIntents      int
-	TotalAgents       int
-	Score             float64
-	LastInteractedAt  *time.Time
-	AgentsList        []string
 }
 
 type UserInfoRecord struct {
@@ -340,13 +329,24 @@ func New(dsn string) *DB {
 			organization_id   TEXT DEFAULT '',
 			time              TIMESTAMPTZ DEFAULT NOW()
 		);
-		ALTER TABLE new_interactions ADD COLUMN IF NOT EXISTS type TEXT DEFAULT '';
-		ALTER TABLE new_interactions ADD COLUMN IF NOT EXISTS direction TEXT DEFAULT '';
-		ALTER TABLE new_interactions ADD COLUMN IF NOT EXISTS signature TEXT NOT NULL DEFAULT '';
-		ALTER TABLE new_interactions ADD COLUMN IF NOT EXISTS hash TEXT NOT NULL DEFAULT '';
-		-- JSON (not JSONB): JSON keeps the input text exactly, JSONB reorders keys
-		-- and strips whitespace. raw_data must be the envelope exactly as received.
-		ALTER TABLE new_interactions ADD COLUMN IF NOT EXISTS raw_data JSON NOT NULL DEFAULT '{}'::json;
+	`)
+	if err != nil {
+		log.Fatal(err)
+	}
+	// An unconditional startup ALTER locks its table whole, so columns are
+	// added only when missing (see addMissingColumns).
+	if err := addInteractionColumns(conn); err != nil {
+		log.Fatalf("[db] %v", err)
+	}
+	if err := addToolKeysColumn(conn); err != nil {
+		log.Fatalf("[db] %v", err)
+	}
+	toolsCreated, err := createToolsTable(conn)
+	if err != nil {
+		log.Fatalf("[db] %v", err)
+	}
+
+	_, err = conn.Exec(`
 		DO $$
 		BEGIN
 			IF EXISTS (SELECT 1 FROM information_schema.columns
@@ -356,8 +356,16 @@ func New(dsn string) *DB {
 				ALTER TABLE new_interactions ALTER COLUMN raw_data SET DEFAULT '{}'::json;
 			END IF;
 		END $$;
-		ALTER TABLE new_interactions DROP COLUMN IF EXISTS provenance_req_id;
-		ALTER TABLE new_interactions DROP COLUMN IF EXISTS provenance_record_id;
+		DO $$
+		BEGIN
+			IF EXISTS (SELECT 1 FROM information_schema.columns
+			           WHERE table_name = 'new_interactions'
+			             AND column_name IN ('provenance_req_id', 'provenance_record_id')) THEN
+				ALTER TABLE new_interactions
+					DROP COLUMN IF EXISTS provenance_req_id,
+					DROP COLUMN IF EXISTS provenance_record_id;
+			END IF;
+		END $$;
 		DO $$
 		BEGIN
 			IF EXISTS (
@@ -404,14 +412,9 @@ func New(dsn string) *DB {
 			ORDER BY i.intent_id, i.time ASC
 		) sub
 		WHERE ni.intent_id = sub.intent_id AND COALESCE(ni.initiator_name, '') = '';
-		CREATE TABLE IF NOT EXISTS new_tools (
-			did             TEXT PRIMARY KEY,
-			name            TEXT,
-			organization_id TEXT
-		);
 		-- pending_branches: short-lived bridge between the two separate HTTP
 		-- calls of one on-chain txn (/rubix/v1/tx then /rubix/v1/signature).
-		-- Since intent_id is now the nftId shared across every txn/branch for
+		-- Since intent_id is now the nftId shared across every txn for
 		-- that intent, we can no longer use intent_id to find "the rows this
 		-- particular txn call just inserted" once /signature responds — this
 		-- table is that lookup, keyed by the /tx response's result.id, and is
@@ -450,7 +453,6 @@ func New(dsn string) *DB {
 			observed_at     TIMESTAMPTZ DEFAULT NOW(),
 			PRIMARY KEY (request_id, source, destination)
 		);
-		CREATE INDEX IF NOT EXISTS auth_evidence_run_idx ON auth_evidence (run_id);
 	`)
 	if err != nil {
 		log.Fatal(err)
@@ -459,8 +461,6 @@ func New(dsn string) *DB {
 	// Runtime migrations for existing databases.
 	conn.Exec(`ALTER TABLE new_agents ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW()`)
 	conn.Exec(`ALTER TABLE new_agents ADD COLUMN IF NOT EXISTS revoked BOOLEAN NOT NULL DEFAULT FALSE`)
-	conn.Exec(`ALTER TABLE new_interactions ADD COLUMN IF NOT EXISTS message TEXT DEFAULT ''`)
-	conn.Exec(`ALTER TABLE auth_evidence ADD COLUMN IF NOT EXISTS identity_name TEXT`)
 	conn.Exec(`ALTER TABLE new_admins ADD COLUMN IF NOT EXISTS name TEXT DEFAULT ''`)
 	conn.Exec(`ALTER TABLE new_admins ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW()`)
 	// Admin passwords live only on the admin server; drop the old local copies.
@@ -655,32 +655,32 @@ func New(dsn string) *DB {
 			log.Printf("[migrate] sessions: %v", err)
 		}
 	}
-	// Migrate new_tools primary key from (did, organization_id) → did.
-	conn.Exec(`DELETE FROM new_tools WHERE ctid NOT IN (SELECT MIN(ctid) FROM new_tools GROUP BY did)`)
-	conn.Exec(`ALTER TABLE new_tools DROP CONSTRAINT IF EXISTS new_tools_pkey`)
-	conn.Exec(`ALTER TABLE new_tools ADD PRIMARY KEY (did) `)
-	conn.Exec(`ALTER TABLE new_tools ALTER COLUMN organization_id DROP NOT NULL`)
-	// agents_list: JSON array of agent DIDs that have contacted this tool so
-	// far. Same convention as new_intents.interaction_ids — a plain TEXT
-	// column holding a JSON-encoded []string, marshaled/unmarshaled in Go.
-	conn.Exec(`ALTER TABLE new_tools ADD COLUMN IF NOT EXISTS agents_list TEXT DEFAULT '[]'`)
-	conn.Exec(`ALTER TABLE new_interactions ADD COLUMN IF NOT EXISTS threat_id TEXT NOT NULL DEFAULT ''`)
-	// warning_codes: the 51xx codes that currently apply to this interaction,
-	// computed by RecomputeWarnings from its auth evidence, the destinations'
-	// trust status and the credentials' status. Rebuilt whole on every
-	// recompute, so a code that stops applying disappears.
-	conn.Exec(`ALTER TABLE new_interactions ADD COLUMN IF NOT EXISTS warning_codes INT[] NOT NULL DEFAULT '{}'`)
 	// Warning 5105 (shared key) is disabled for now (handler.ComputeWarnings).
 	// Strip it from interactions computed before, so intents stop counting it.
 	// Remove this when 5105 is turned back on.
 	conn.Exec(`UPDATE new_interactions SET warning_codes = array_remove(warning_codes, 5105) WHERE 5105 = ANY(warning_codes)`)
 	// RecomputeWarnings looks evidence up by credential.
-	conn.Exec(`CREATE INDEX IF NOT EXISTS idx_auth_evidence_credential ON auth_evidence (credential_id)`)
+	createIndexIfMissing(conn, "idx_auth_evidence_credential", `CREATE INDEX IF NOT EXISTS idx_auth_evidence_credential ON auth_evidence (credential_id)`)
+	createIndexIfMissing(conn, "auth_evidence_run_idx", `CREATE INDEX IF NOT EXISTS auth_evidence_run_idx ON auth_evidence (run_id)`)
+	if err := addAuthEvidenceColumns(conn); err != nil {
+		log.Fatalf("[db] %v", err)
+	}
 	conn.Exec(`CREATE TABLE IF NOT EXISTS apps (
 		did        TEXT PRIMARY KEY,
 		name       TEXT NOT NULL DEFAULT '',
 		created_at TIMESTAMPTZ DEFAULT NOW()
 	)`)
+
+	// admin_services: services registered through /core/v1/register-admin-service
+	// (the AgentDNA gateway).
+	if _, err := conn.Exec(`CREATE TABLE IF NOT EXISTS admin_services (
+		did             TEXT PRIMARY KEY,
+		name            TEXT NOT NULL,
+		organization_id TEXT NOT NULL DEFAULT '',
+		created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	)`); err != nil {
+		log.Fatalf("[db] admin_services: %v", err)
+	}
 
 	conn.Exec(`CREATE TABLE IF NOT EXISTS threats (
 		id             TEXT PRIMARY KEY,
@@ -702,14 +702,14 @@ func New(dsn string) *DB {
 
 	// Observability page: hop lookups filter/join on these columns on every
 	// request (org+time window, per-intent, per-DID-pair, per-initiator).
-	conn.Exec(`CREATE INDEX IF NOT EXISTS idx_interactions_org_time ON new_interactions (organization_id, time)`)
-	conn.Exec(`CREATE INDEX IF NOT EXISTS idx_interactions_intent_id ON new_interactions (intent_id)`)
+	createIndexIfMissing(conn, "idx_interactions_org_time", `CREATE INDEX IF NOT EXISTS idx_interactions_org_time ON new_interactions (organization_id, time)`)
+	createIndexIfMissing(conn, "idx_interactions_intent_id", `CREATE INDEX IF NOT EXISTS idx_interactions_intent_id ON new_interactions (intent_id)`)
 	// Incidents per intent: the intent-list threats/safe filter and its counts.
-	conn.Exec(`CREATE INDEX IF NOT EXISTS idx_interactions_threat_intent ON new_interactions (intent_id) WHERE threat = 1`)
-	conn.Exec(`CREATE INDEX IF NOT EXISTS idx_interactions_from_to ON new_interactions (initiator_did, interacted_to_did)`)
+	createIndexIfMissing(conn, "idx_interactions_threat_intent", `CREATE INDEX IF NOT EXISTS idx_interactions_threat_intent ON new_interactions (intent_id) WHERE threat = 1`)
+	createIndexIfMissing(conn, "idx_interactions_from_to", `CREATE INDEX IF NOT EXISTS idx_interactions_from_to ON new_interactions (initiator_did, interacted_to_did)`)
 	conn.Exec(`CREATE INDEX IF NOT EXISTS idx_intents_initiator ON new_intents (initiator_did)`)
 	// Auth evidence is matched to its interaction by signature (request_id).
-	conn.Exec(`CREATE INDEX IF NOT EXISTS idx_interactions_signature ON new_interactions (signature)`)
+	createIndexIfMissing(conn, "idx_interactions_signature", `CREATE INDEX IF NOT EXISTS idx_interactions_signature ON new_interactions (signature)`)
 
 	// Resources: every destination a server called while serving a request
 	// (auth_evidence rows with source server_out).
@@ -846,6 +846,11 @@ func New(dsn string) *DB {
 		log.Printf("[resources] backfill FAILED: %v", err)
 	} else if n > 0 {
 		log.Printf("[resources] backfilled %d access record(s)", n)
+	}
+	if toolsCreated {
+		if err := d.backfillTools(); err != nil {
+			log.Printf("[tools] backfill FAILED: %v", err)
+		}
 	}
 
 	return d

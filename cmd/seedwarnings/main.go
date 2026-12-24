@@ -38,8 +38,9 @@ const (
 	agentA = "seedw-agent-a"
 	agentB = "seedw-agent-b"
 	agentC = "seedw-agent-c"
-	toolX  = "seedw-tool-billing"
-	toolY  = "seedw-tool-docs"
+	// Tools: used both as the DID in the chain and as the tool's key hash.
+	toolX = "seedw-tool-billing"
+	toolY = "seedw-tool-docs"
 )
 
 var (
@@ -67,6 +68,7 @@ type interaction struct {
 // evidence is one auth_evidence row. nil pointers write NULL.
 type evidence struct {
 	req, source, dest      string
+	tool                   string // res_info.key_hash: the tool that sent it
 	method, cred, identity *string
 	status                 string
 	observed               *time.Time
@@ -107,6 +109,16 @@ func main() {
 	}
 
 	intents, ev := buildSeed()
+	// A tool's own calls name it as well: the tool the request went to.
+	for _, in := range intents {
+		for _, h := range in.hops {
+			for i := range ev {
+				if ev[i].req == h.sig && ev[i].source == handler.SourceServerOut && (h.to == toolX || h.to == toolY) {
+					ev[i].tool = h.to
+				}
+			}
+		}
+	}
 	if err := insertSeed(conn, intents, ev); err != nil {
 		log.Fatalf("insert: %v", err)
 	}
@@ -120,6 +132,9 @@ func main() {
 				sigs = append(sigs, h.sig)
 			}
 		}
+	}
+	if err := d.SyncTools(sigs); err != nil {
+		log.Fatalf("sync tools: %v", err)
 	}
 	for _, s := range sigs {
 		if _, err := d.RecordResourcesForRequest(s); err != nil {
@@ -174,7 +189,7 @@ func buildSeed() ([]intent, []evidence) {
 	plumbing := func(sig, tool string, t time.Time) {
 		ev = append(ev,
 			evidence{req: sig, source: "client_out", dest: "127.0.0.1", method: str("bearer_opaque"), cred: str("seedw-cred-session"), status: "accepted", observed: sec(t, 0)},
-			evidence{req: sig, source: "server_in", dest: tool, method: str("bearer_opaque"), cred: str("seedw-cred-session"), status: "unknown", observed: sec(t, 0)},
+			evidence{req: sig, source: "server_in", dest: tool, tool: tool, method: str("bearer_opaque"), cred: str("seedw-cred-session"), status: "unknown", observed: sec(t, 0)},
 		)
 	}
 	out := func(sig, dest, method string, cred *string, t time.Time) {
@@ -345,9 +360,6 @@ func insertSeed(conn *sql.DB, intents []intent, ev []evidence) error {
 		exec(`INSERT INTO new_agents (did, name, deployer_did, organization_id, policy, created_at) VALUES ($1, $2, $3, $4, '', $5)`,
 			a.did, a.name, *user1, *orgID, nowRef.AddDate(0, 0, -7))
 	}
-	exec(`INSERT INTO new_tools (did, name, organization_id, agents_list) VALUES
-		($1, 'Seed Billing MCP', $3, '["seedw-agent-a","seedw-agent-b","seedw-agent-c"]'),
-		($2, 'Seed Docs MCP',    $3, '["seedw-agent-a","seedw-agent-b","seedw-agent-c"]')`, toolX, toolY, *orgID)
 
 	exec(`INSERT INTO resource_bases (base_url, name, trust_status) VALUES
 		('api.trusted.seedw.test',   'Seed Trusted API',   'Trusted'),
@@ -413,10 +425,10 @@ func insertSeed(conn *sql.DB, intents []intent, ev []evidence) error {
 			observed = *e.observed
 		}
 		exec(`INSERT INTO auth_evidence (request_id, source, run_id, auth_method, credential_id, identity_id, identity_name,
-			auth_status, key_version, destination, organization_id, observed_at)
-			VALUES ($1, $2, 'seedw-run', $3, $4, $5, NULL, $6, 'seedw-kv1', $7, $8, $9)
+			auth_status, key_version, destination, organization_id, observed_at, res_name, res_key_hash)
+			VALUES ($1, $2, 'seedw-run', $3, $4, $5, NULL, $6, 'seedw-kv1', $7, $8, $9, $10, $11)
 			ON CONFLICT DO NOTHING`,
-			e.req, e.source, sqlStr(e.method), sqlStr(e.cred), sqlStr(e.identity), e.status, e.dest, *orgID, observed)
+			e.req, e.source, sqlStr(e.method), sqlStr(e.cred), sqlStr(e.identity), e.status, e.dest, *orgID, observed, names[e.tool], e.tool)
 	}
 	if err != nil {
 		return err
@@ -434,7 +446,7 @@ func removeSeed(conn *sql.DB) error {
 		`DELETE FROM resource_bases   WHERE host LIKE '%seedw.test'`,
 		`DELETE FROM credentials      WHERE credential_id  LIKE 'seedw-%'`,
 		`DELETE FROM new_agents       WHERE did            LIKE 'seedw-%'`,
-		`DELETE FROM new_tools        WHERE did            LIKE 'seedw-%'`,
+		`DELETE FROM new_tools        WHERE key_hash       LIKE 'seedw-%'`,
 	} {
 		if _, err := conn.Exec(q); err != nil {
 			return fmt.Errorf("%s: %w", q, err)

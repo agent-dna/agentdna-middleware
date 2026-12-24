@@ -115,8 +115,11 @@ func (h *Handler) recomputeWarnings(signatures []string, resourceID, credentialI
 
 // backfillWeakAuthWarnings gives 5104 to interactions stored before the rule
 // existed: those whose request called a destination with a weak auth method
-// but which don't carry the code yet. Run at startup. Once they are
-// recomputed it finds nothing, so later startups do no work.
+// but which don't carry the code yet. Run at startup, in its own goroutine.
+// RecomputeWarnings works through them in chunks, each its own short
+// transaction, so live recomputes interleave with it instead of waiting for
+// all of it. Once they are recomputed it finds nothing, so later startups do
+// no work.
 func (h *Handler) backfillWeakAuthWarnings() {
 	sigs, err := h.db.SignaturesMissingAuthWarning(weakAuthMethods, warnWeakAuth)
 	if err != nil {

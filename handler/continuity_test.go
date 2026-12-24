@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"encoding/json"
 	"testing"
 
 	"agentdna-ratelimit-auth/db"
@@ -143,18 +144,18 @@ func TestHopsWithoutCredentialsAreSkipped(t *testing.T) {
 	}
 }
 
-// Interactions are named "<intentID>-<n>". Sorting them as text gives
-// 1, 10, 11, 2 - which walks the run in the wrong order.
+// Interactions are named "<intentID>-<branch>.<n>". Sorting them as text gives
+// 1.1, 1.10, 1.2 - which walks the run in the wrong order.
 func TestOrderingUsesTheNumericSuffix(t *testing.T) {
 	interactions := []*db.InteractionRecord{
-		{IntentID: "intent-abc", InteractionID: "intent-abc-10", Signature: "sig-10"},
-		{IntentID: "intent-abc", InteractionID: "intent-abc-2", Signature: "sig-2"},
-		{IntentID: "intent-abc", InteractionID: "intent-abc-1", Signature: "sig-1"},
+		{IntentID: "intent-abc", InteractionID: "intent-abc-1.10", Signature: "sig-10"},
+		{IntentID: "intent-abc", InteractionID: "intent-abc-1.2", Signature: "sig-2"},
+		{IntentID: "intent-abc", InteractionID: "intent-abc-1.1", Signature: "sig-1"},
 	}
 
 	got := interactionOrder(interactions)
 
-	want := []string{"intent-abc-1", "intent-abc-2", "intent-abc-10"}
+	want := []string{"intent-abc-1.1", "intent-abc-1.2", "intent-abc-1.10"}
 	for i, expected := range want {
 		if got[i].InteractionID != expected {
 			t.Errorf("position %d: want %s, got %s", i, expected, got[i].InteractionID)
@@ -162,18 +163,16 @@ func TestOrderingUsesTheNumericSuffix(t *testing.T) {
 	}
 }
 
-// A fork's branches are "<intentID>-<forkPos>-<letter>-<offset>". Each branch
-// must follow the trunk as one contiguous path, at its real depth, rather than
-// every branch's first hop collapsing onto position 1.
+// Every txn is one branch. Each branch must read as one contiguous path, in
+// chain order, even though GetInteractionsByIntent returns branches
+// interleaved by time.
 func TestOrderingKeepsBranchesTogether(t *testing.T) {
 	in := func(id string) *db.InteractionRecord {
 		return &db.InteractionRecord{IntentID: "nft", InteractionID: id, Signature: "sig-" + id}
 	}
-	// Time order, as GetInteractionsByIntent returns it: branches interleave.
 	interactions := []*db.InteractionRecord{
-		in("nft-1"), in("nft-2-a-1"), in("nft-2-a-2"), in("nft-2-b-1"), in("nft-2-b-2"), in("legacy-uuid"),
+		in("nft-2.1"), in("nft-1.1"), in("legacy-uuid"), in("nft-2.2"), in("nft-1.2"), in("nft-10.1"),
 	}
-	interactions[1], interactions[3] = interactions[3], interactions[1]
 
 	got := interactionOrder(interactions)
 
@@ -182,11 +181,11 @@ func TestOrderingKeepsBranchesTogether(t *testing.T) {
 		position int
 		branch   string
 	}{
-		{"nft-1", 1, ""},
-		{"nft-2-a-1", 2, "a"},
-		{"nft-2-a-2", 3, "a"},
-		{"nft-2-b-1", 2, "b"},
-		{"nft-2-b-2", 3, "b"},
+		{"nft-1.1", 1, "1"},
+		{"nft-1.2", 2, "1"},
+		{"nft-2.1", 1, "2"},
+		{"nft-2.2", 2, "2"},
+		{"nft-10.1", 1, "10"},
 		{"legacy-uuid", 0, ""},
 	}
 	if len(got) != len(want) {
@@ -377,5 +376,36 @@ func TestEveryBackendCallOfAHopIsShown(t *testing.T) {
 	if want := []string{"client_out", "server_in", "server_out"}; len(got.Sources) != 3 ||
 		got.Sources[0] != want[0] || got.Sources[1] != want[1] || got.Sources[2] != want[2] {
 		t.Errorf("each source listed once, got %v", got.Sources)
+	}
+}
+
+// intent-info's authEvidence entries carry the columns added for intent_id,
+// checks and res_info, and old rows without them still give [] and "".
+func TestAuthEvidenceEntriesNewColumns(t *testing.T) {
+	got := authEvidenceEntries([]*db.AuthEvidenceRecord{
+		{
+			RequestID: "SIG-1", Source: "server_in", Destination: "did:adna:validation-service",
+			AuthMethod: "bearer_jwt", AuthStatus: "unknown",
+			IntentID: "INTENT-1",
+			Checks: []db.AuthCheck{
+				{CheckType: "cbac", Status: "failed"},
+				{CheckType: "safelist", Status: "skipped", Message: "not safelisted: did:example:agent"},
+			},
+			ResName: "Support Gateway", ResKeyHash: "abc123",
+		},
+		{RequestID: "SIG-1", Source: "server_out", Destination: "https://api.example.com"},
+	})
+	b, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `[` +
+		`{"requestID":"SIG-1","source":"server_in","runID":"","destination":"did:adna:validation-service","authMethod":"bearer_jwt","credentialID":"","identityID":null,"identityName":null,"authStatus":"unknown","keyVersion":"","observedAt":"",` +
+		`"intentID":"INTENT-1","checks":[{"checkType":"cbac","status":"failed","message":""},{"checkType":"safelist","status":"skipped","message":"not safelisted: did:example:agent"}],"resInfo":{"name":"Support Gateway","keyHash":"abc123"}},` +
+		`{"requestID":"SIG-1","source":"server_out","runID":"","destination":"https://api.example.com","authMethod":"","credentialID":"","identityID":null,"identityName":null,"authStatus":"","keyVersion":"","observedAt":"",` +
+		`"intentID":"","checks":[],"resInfo":{"name":"","keyHash":""}}` +
+		`]`
+	if string(b) != want {
+		t.Errorf("got  %s\nwant %s", b, want)
 	}
 }

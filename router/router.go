@@ -9,7 +9,8 @@ func Register(r *gin.Engine, h *handler.Handler) {
 	r.GET("/healthz", h.Healthz)
 	r.POST("/core/v1/register-user", h.CoreRegisterUser)
 	r.POST("/core/v1/register-agent", h.CoreRegisterAgent)
-	r.POST("/core/v1/register-tool", h.AppRegistration)
+	r.POST("/core/v1/register-admin-service", h.RegisterAdminService) // the AgentDNA gateway, by X-Admin-Service-Key
+	r.POST("/core/v1/admin/safelist", h.CheckSafelist)                // relays the admin server's safelist/check
 	r.GET("/core/v1/did-by-email", h.CoreDIDByEmail)
 	// Authentication evidence from an observation point (MCP server, gateway).
 	r.POST("/core/v1/auth-evidence", h.StoreAuthEvidence)
@@ -58,7 +59,7 @@ func Register(r *gin.Engine, h *handler.Handler) {
 	dashboard.GET("/tool-agent-scores", h.ToolAgentScores)
 	dashboard.POST("/revoke-agent", h.RevokeAgent)
 	dashboard.POST("/unrevoke-agent", h.UnrevokeAgent)
-	dashboard.POST("/update-user-status", h.UpdateUserStatus) // admin: revoke / whitelist a user (by email) on the admin server
+	dashboard.POST("/update-user-status", h.UpdateUserStatus) // admin: revoke / safelist a user (by email) on the admin server
 	dashboard.GET("/intent-info", h.IntentInfo)
 	dashboard.GET("/intent-auth-evidence", h.IntentAuthEvidence)
 	dashboard.GET("/resources-list", h.ResourcesList)

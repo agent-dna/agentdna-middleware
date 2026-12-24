@@ -55,8 +55,8 @@ type provenanceCtxKey string
 const (
 	// ctxIntentIDKey carries the *branchWriteResult produced while handling a
 	// /tx intent workflow so the /tx response hook knows exactly which rows
-	// this call just inserted (or relabeled), for a possible rollback or for
-	// tracking under the /tx response's result.id.
+	// this call just inserted, for a possible rollback or for tracking under
+	// the /tx response's result.id.
 	ctxIntentIDKey provenanceCtxKey = "provenance_intent_id"
 	// ctxSignatureIDKey carries the id from a /signature request body so the
 	// /signature response hook knows which pending branch to resolve.
@@ -65,21 +65,30 @@ const (
 
 // branchWriteResult is what handleIntentWorkflow produces for one txn: the
 // intent (nftId) it belongs to, and exactly which interaction rows this call
-// inserted or relabeled — the information needed to either track the txn
+// inserted — the information needed to either track the txn
 // under its eventual /tx response id (for a possible /signature rollback) or
 // roll it back immediately if /tx itself reports failure.
 type branchWriteResult struct {
-	IntentID     string
-	InsertedIDs  []string
-	InsertedKeys []db.HopKey // the same hops by identity, which survives relabeling
-	Renamed      []db.RenamedInteractionID
+	IntentID    string
+	InsertedIDs []string // this txn's branch: <intentID>-<branch>.1, .2, ...
+	Signatures  []string // the inserted hops' signatures (unsigned hops left out)
 }
 
-// isEmpty reports whether this call inserted or relabeled nothing at all —
-// i.e. the txn was a fully duplicate replay of hops already stored for this
-// intent, so there's nothing to roll back or track.
+// isEmpty reports whether this call inserted nothing at all (a txn with no
+// interactions), so there's nothing to roll back or track.
 func (b *branchWriteResult) isEmpty() bool {
-	return b == nil || (len(b.InsertedIDs) == 0 && len(b.Renamed) == 0)
+	return b == nil || len(b.InsertedIDs) == 0
+}
+
+// threatToStore is one threat row of a txn: resolved before the intent's lock
+// is taken (a guard reason can need a network call) and written inside it.
+type threatToStore struct {
+	ID      string // <intentID>-threat-<envelope hash>
+	BlockID string // <intentID>-block-<envelope hash>
+	Hash    string // the envelope's hash, which links its interaction to the row
+	Code    int
+	Message string
+	Time    time.Time
 }
 
 type Handler struct {
@@ -89,6 +98,8 @@ type Handler struct {
 	session             SessionConfig
 	orgID               string
 	adminServiceURL     string
+	serviceAPIKey       string // SERVICE_API_KEY, sent to the admin server
+	adminServiceKey     string // ADMIN_SERVICE_KEY, expected from the AgentDNA gateway
 	cbacServiceURL      string
 	createAgentEndpoint string
 	updateAgentEndpoint string
@@ -112,6 +123,8 @@ func New(database *db.DB, backendURL *url.URL, session SessionConfig, orgID, adm
 		session:             session,
 		orgID:               orgID,
 		adminServiceURL:     adminServiceURL,
+		serviceAPIKey:       serviceAPIKeyFromEnv(),
+		adminServiceKey:     adminServiceKeyFromEnv(),
 		cbacServiceURL:      cbacServiceURL,
 		createAgentEndpoint: createAgentEndpoint,
 		updateAgentEndpoint: updateAgentEndpoint,
@@ -132,8 +145,10 @@ func New(database *db.DB, backendURL *url.URL, session SessionConfig, orgID, adm
 	log.Printf("[threat-codes] loaded %d codes from error_code.json", len(codes))
 	h.credentialMaxAge = credentialMaxAgeFromEnv()
 	h.credentialRejectionLimit = credentialRejectionLimitFromEnv()
-	// Interactions stored before 5104 existed get it now (see backfillWeakAuthWarnings).
-	h.backfillWeakAuthWarnings()
+	// Interactions stored before 5104 existed get it now (see
+	// backfillWeakAuthWarnings), in the background: it can be thousands of
+	// requests, and the server serves meanwhile.
+	go h.backfillWeakAuthWarnings()
 	// Capture blockchain transaction provenance from the upstream responses.
 	proxy.ModifyResponse = h.captureRubixResponse
 	proxy.ErrorHandler = h.proxyError
@@ -376,7 +391,7 @@ func (h *Handler) setAdminServerPassword(username, newPassword string) (int, err
 		return http.StatusBadGateway, fmt.Errorf("failed to reach admin server: %v", err)
 	}
 	b, _ := json.Marshal(map[string]string{"username": username, "new_password": newPassword})
-	resp, err := adminHTTP.Post(endpoint, "application/json", bytes.NewReader(b))
+	resp, err := h.postAdminServer(adminHTTP, endpoint, "application/json", bytes.NewReader(b))
 	if err != nil {
 		return http.StatusBadGateway, fmt.Errorf("failed to reach admin server: %v", err)
 	}
@@ -464,7 +479,8 @@ func (h *Handler) ProxyHandler(c *gin.Context) {
 						c.AbortWithStatusJSON(http.StatusBadRequest, Response{Status: false, Message: "invalid intent_workflow transaction: " + err.Error()})
 						return
 					}
-					// Every actor must already be a registered user, agent or tool.
+					// Every actor must already be a registered user, agent or admin service. Tools
+					// have no DID and never sign, so they are not actors here.
 					// Unknown ones are never created from a txn: the whole txn is
 					// rejected, nothing is stored and it never reaches the node.
 					unknown, err := h.db.UnregisteredDIDs(intentActorDIDs(data, nftInfo.Initiator))
@@ -478,7 +494,7 @@ func (h *Handler) ProxyHandler(c *gin.Context) {
 						c.AbortWithStatusJSON(http.StatusForbidden, Response{
 							Status:  false,
 							Code:    ErrCodeUnregisteredActor,
-							Message: fmt.Sprintf("transaction rejected: %d actor(s) not registered as a user, agent or tool", len(unknown)),
+							Message: fmt.Sprintf("transaction rejected: %d actor(s) not registered as a user, agent or admin service", len(unknown)),
 							Data:    gin.H{"unregisteredDIDs": unknown},
 						})
 						return
@@ -489,8 +505,8 @@ func (h *Handler) ProxyHandler(c *gin.Context) {
 					// non-/tx paths — only captureTxResponse (path-gated) reads it.
 					branch, wfErr := h.handleIntentWorkflow(nftInfo, data)
 					if wfErr == nil && branch != nil {
-						log.Printf("[provenance] tx: captured intent_id=%s inserted=%d renamed=%d, stashing in context",
-							branch.IntentID, len(branch.InsertedIDs), len(branch.Renamed))
+						log.Printf("[provenance] tx: captured intent_id=%s inserted=%d, stashing in context",
+							branch.IntentID, len(branch.InsertedIDs))
 						r = r.WithContext(context.WithValue(r.Context(), ctxIntentIDKey, branch))
 					} else {
 						log.Printf("[provenance] tx: FAILED to capture intent workflow wfErr=%v", wfErr)
@@ -577,10 +593,10 @@ func (h *Handler) captureTxResponse(resp *http.Response) {
 		return
 	}
 	if branch.isEmpty() {
-		log.Printf("[provenance] tx: intent_id=%s fully duplicate replay, not tracking req_id=%s", intentID, txResp.Result.ID)
+		log.Printf("[provenance] tx: intent_id=%s stored no interactions, not tracking req_id=%s", intentID, txResp.Result.ID)
 		return
 	}
-	if err := h.db.InsertPendingBranch(txResp.Result.ID, intentID, branch.InsertedIDs, branch.InsertedKeys, branch.Renamed); err != nil {
+	if err := h.db.InsertPendingBranch(txResp.Result.ID, intentID, branch.InsertedIDs); err != nil {
 		log.Printf("[provenance] tx: track pending branch failed intent_id=%s req_id=%s: %v", intentID, txResp.Result.ID, err)
 		return
 	}
@@ -590,10 +606,10 @@ func (h *Handler) captureTxResponse(resp *http.Response) {
 // rollbackTxBranch removes what an intent txn wrote when its /tx call failed.
 func (h *Handler) rollbackTxBranch(branch *branchWriteResult, reason string) {
 	if branch.isEmpty() {
-		log.Printf("[provenance] tx: failed (%s) intent_id=%s but it was a fully duplicate replay — nothing to roll back", reason, branch.IntentID)
+		log.Printf("[provenance] tx: failed (%s) intent_id=%s but it stored no interactions — nothing to roll back", reason, branch.IntentID)
 		return
 	}
-	interactionsDeleted, intentsDeleted, err := h.db.RollbackBranch(branch.IntentID, branch.InsertedKeys, branch.InsertedIDs)
+	interactionsDeleted, intentsDeleted, err := h.db.RollbackBranch(branch.IntentID, branch.InsertedIDs)
 	if err != nil {
 		log.Printf("[provenance] tx: failed (%s), rollback failed intent_id=%s: %v", reason, branch.IntentID, err)
 		return
@@ -662,7 +678,7 @@ func (h *Handler) captureSignatureResponse(resp *http.Response) {
 	}
 
 	// Confirmed: stop tracking the txn. A pending row left behind would later
-	// be handed hops by other branches' rollbacks and never be resolved, so a
+	// be handed hops by other txns' rollbacks and never be resolved, so a
 	// transient DB error gets a couple of retries.
 	var err2 error
 	for attempt, wait := range []time.Duration{0, 50 * time.Millisecond, 250 * time.Millisecond} {
@@ -722,27 +738,20 @@ func (h *Handler) handleAgentNFT(nftInfo NFTInfo) error {
 }
 
 // handleIntentWorkflow stores the intent-workflow interactions and returns
-// what this call wrote (intent id plus inserted/relabeled interaction ids) so
+// what this call wrote (intent id plus inserted interaction ids) so
 // the caller can correlate the /tx response for provenance and roll back
 // precisely this call's contribution if the txn ultimately fails.
 // data must already have passed validateIntentWorkflow (non-empty id, every
 // envelope signed).
 func (h *Handler) handleIntentWorkflow(nftInfo NFTInfo, data *intentWorkflowData) (*branchWriteResult, error) {
 	// intent_id is the workflow's nft/content id (data.id) — the same value
-	// across every txn belonging to this logical intent, including ones that
-	// share a common hop prefix and then branch.
+	// across every txn belonging to this logical intent.
 	intentID := data.Id
 	orgID := h.orgID
 
 	// All envelope nodes sorted oldest→newest.
 	allEnvelopes := collectAllEnvelopes(data.Envelope)
-	// Initiator is always the root (base, no-parent) envelope's From — the entity
-	// that actually kicked off the chain — not the NFT payload's initiator field.
-	// Found by walking to the envelope with no ParentEnvelope, not by assuming
-	// allEnvelopes[0] is it: envelopes minted back-to-back can share the same
-	// second-resolution epoch, and sort.Slice is unstable, so an epoch tie can put
-	// a different envelope at index 0 (seen in practice: a delegate envelope tied
-	// with the actual root and won the sort).
+
 	var rootEnvelope *workflowEnvelope
 	for _, e := range allEnvelopes {
 		if len(e.ParentEnvelope) == 0 {
@@ -757,9 +766,8 @@ func (h *Handler) handleIntentWorkflow(nftInfo NFTInfo, data *intentWorkflowData
 	}
 	initiatorDID := rootEnvelope.From
 	initiatorName := h.resolveActorName(initiatorDID, "")
-	// Executor is the NFT payload's initiator (the entity that submitted the
-	// transaction) — distinct from initiatorDID. Used to close the provenance
-	// line back to whoever actually submitted the tx.
+    //executor is the actor who initiated the workflow. 
+	//If it's not present in the NFT info, we fall back to the initiator's name or DID.
 	executor := nftInfo.Initiator
 	if executor == "" {
 		executor = initiatorName
@@ -768,8 +776,11 @@ func (h *Handler) handleIntentWorkflow(nftInfo NFTInfo, data *intentWorkflowData
 		executor = initiatorDID
 	}
 
-	// ── Store a threat row per threat-signalling envelope ─────────────────────
-	hashToThreatID := map[string]string{} // envelope hash → threat ID, for linking interactions
+	// ── Resolve a threat row per threat-signalling envelope ───────────────────
+	// Only resolved here: the rows are written inside the intent's lock below,
+	// in the same transaction as the interactions that point to them.
+	var threats []threatToStore
+	threatHashSeen := map[string]bool{}
 	// Guard/CBAC envelopes carry an interaction hash as their payload, not
 	// text; their hops show the resolved reason instead (keyed by signature,
 	// which every envelope has).
@@ -780,7 +791,7 @@ func (h *Handler) handleIntentWorkflow(nftInfo NFTInfo, data *intentWorkflowData
 
 		// threats.interaction_id is keyed by the envelope's own hash rather
 		// than idx: idx is only this call's local position in its own DAG
-		// walk, and since intent_id is shared across every txn/branch of one
+		// walk, and since intent_id is shared across every txn of one
 		// nftId, two different txns' envelopes can land on the same idx. A
 		// hash-based id is stable and collision-free across calls.
 		blockIDSuffix := env.Hash
@@ -804,9 +815,9 @@ func (h *Handler) handleIntentWorkflow(nftInfo NFTInfo, data *intentWorkflowData
 					threatMsg = h.fetchCbacDecisionReason(msg)
 				}
 			} else {
-				// Non-guard codes (1001 whitelist, 2xxx COCA, 4001 MCP tool exec,
+				// Non-guard codes (1001 safelist, 2xxx COCA, 4001 MCP tool exec,
 				// etc.) — the envelope's own payload already carries the specific
-				// message for these (e.g. "Agent ... not whitelisted in Admin
+				// message for these (e.g. "Agent ... not safelisted in Admin
 				// server"), same text as what's stored as the interaction's message.
 				threatMsg = msg
 			}
@@ -836,18 +847,20 @@ func (h *Handler) handleIntentWorkflow(nftInfo NFTInfo, data *intentWorkflowData
 			// interaction — an orphaned row that inflates threat-count queries
 			// that scan the threats table directly instead of joining through
 			// new_interactions (e.g. GetTopThreats).
-			if env.Hash != "" && hashToThreatID[env.Hash] != "" {
+			if env.Hash != "" && threatHashSeen[env.Hash] {
 				log.Printf("[intentWorkflow] skipping duplicate threat idx=%d code=%d hash=%s (already recorded)", idx, env.Code, env.Hash)
 			} else {
-				threatID := fmt.Sprintf("%s-threat-%s", intentID, blockIDSuffix)
-				if err := h.db.StoreThreat(threatID, intentID, blockID, env.Code, threatMsg, time.Unix(env.Epoch, 0).UTC()); err != nil {
-					log.Printf("[intentWorkflow] StoreThreat idx=%d code=%d: %v", idx, env.Code, err)
-				} else {
-					log.Printf("[intentWorkflow] threat stored idx=%d code=%d msg=%q", idx, env.Code, threatMsg)
-					if env.Hash != "" {
-						hashToThreatID[env.Hash] = threatID
-					}
+				if env.Hash != "" {
+					threatHashSeen[env.Hash] = true
 				}
+				threats = append(threats, threatToStore{
+					ID:      fmt.Sprintf("%s-threat-%s", intentID, blockIDSuffix),
+					BlockID: blockID,
+					Hash:    env.Hash,
+					Code:    env.Code,
+					Message: threatMsg,
+					Time:    time.Unix(env.Epoch, 0).UTC(),
+				})
 			}
 		}
 	}
@@ -855,19 +868,17 @@ func (h *Handler) handleIntentWorkflow(nftInfo NFTInfo, data *intentWorkflowData
 	// ── Extract interactions from DAG edges ──────────────────────────────────
 	rawInteractions := extractInteractionsFromEnvelopes(data.Envelope, initiatorDID, executor)
 
-	// Deduplicate: drop only when signature + to are identical — the same
-	// hop identity resolveBranchIDs matches on.
-	type dedupKey struct{ signature, to string }
-	seenKey := map[dedupKey]bool{}
+	// The DAG walk can reach one envelope twice (converging branches); keep
+	// each hop of this txn once.
+	seenSig := map[string]bool{}
 	interactions := rawInteractions[:0]
 	for _, ix := range rawInteractions {
-		k := dedupKey{ix.Signature, ix.ToDID}
-		if ix.Signature != "" && seenKey[k] {
+		if ix.Signature != "" && seenSig[ix.Signature] {
 			log.Printf("[intentWorkflow] dropping duplicate signature=%s from=%s to=%s", ix.Signature, ix.FromDID, ix.ToDID)
 			continue
 		}
 		if ix.Signature != "" {
-			seenKey[k] = true
+			seenSig[ix.Signature] = true
 		}
 		interactions = append(interactions, ix)
 	}
@@ -888,48 +899,48 @@ func (h *Handler) handleIntentWorkflow(nftInfo NFTInfo, data *intentWorkflowData
 	log.Printf("[intentWorkflow] parsed ok — dag_envelopes=%d interactions=%d initiator=%s intentID=%s orgID=%s",
 		len(allEnvelopes), len(interactions), initiatorDID, intentID, orgID)
 
-	// ── Work out what's actually new in this txn ─────────────────────────────
-	// intent_id is now shared across every txn/branch of one nftId, so a
-	// second (or later) txn for the same intent may repeat a shared hop
-	// prefix verbatim before diverging — resolveBranchIDs compares this txn's
-	// hop sequence against what's already stored and decides: nothing new
-	// (fully duplicate replay), a plain trunk extension, or a genuine fork
-	// (optionally relabeling the existing trunk tail into branch "a" the
-	// first time a fork is discovered at a given position).
+	// ── Store this txn as the intent's next branch ───────────────────────────
+	// intent_id is shared across every txn of one nftId. Each txn is one
+	// branch, numbered after the branches already stored, and its whole chain
+	// is stored as it came: <intentID>-<branch>.<n> (see db.HopID).
 	//
-	// Everything from reading the existing hops through saving the intent row
-	// runs in one transaction holding this intent's advisory lock. Without it,
-	// two txns of the same nftId arriving close together (parallel agent
-	// branches) both read "no hops yet", both mint "<id>-1..N", and the
-	// second's rows are silently dropped by ON CONFLICT DO NOTHING — leaving
-	// one straight line instead of a fork. With it, the later txn waits, then
-	// sees the earlier one's rows and resolves a proper branch.
+	// Reading the stored hops through saving the intent row runs in one
+	// transaction holding this intent's advisory lock. Without it, two txns of
+	// the same nftId arriving close together would both pick the same branch
+	// number, and the second's rows would be silently dropped by ON CONFLICT
+	// DO NOTHING.
 	var (
 		branch            *branchWriteResult
-		toolContacts      [][2]string // (tool, agent) pairs, applied after commit
+		branchNo          int
 		threatDetected    bool
 		flowType          string
 		allInteractionIDs []string
-		insertedCount     int
 	)
 	err := h.db.WithIntentLock(intentID, func(tx *db.IntentTx) error {
-		existingHops, err := tx.GetIntentHops(intentID)
+		existingIDs, err := tx.GetIntentHopIDs(intentID)
 		if err != nil {
-			return fmt.Errorf("GetIntentHops: %v", err)
+			return fmt.Errorf("GetIntentHopIDs: %v", err)
 		}
-		isNewIntent := len(existingHops) == 0
-		assignment := resolveBranchIDs(intentID, existingHops, interactions)
+		isNewIntent := len(existingIDs) == 0
+		branchNo = db.NextBranch(intentID, existingIDs)
+		branch = &branchWriteResult{IntentID: intentID}
 
-		for _, r := range assignment.Renamed {
-			if err := tx.RenameInteractionID(r.From, r.To); err != nil {
-				return fmt.Errorf("RenameInteractionID %s->%s: %v", r.From, r.To, err)
+		// Threat rows first, under the same lock as the interactions that point
+		// to them. A row another txn of this intent already stored (same
+		// envelope) is kept and linked to.
+		hashToThreatID := map[string]string{} // envelope hash → threat ID, for linking interactions
+		for _, th := range threats {
+			if err := tx.StoreThreat(th.ID, intentID, th.BlockID, th.Code, th.Message, th.Time); err != nil {
+				return fmt.Errorf("StoreThreat code=%d: %v", th.Code, err)
 			}
-			log.Printf("[intentWorkflow] relabeled trunk row into branch %s -> %s", r.From, r.To)
+			log.Printf("[intentWorkflow] threat stored id=%s code=%d msg=%q", th.ID, th.Code, th.Message)
+			if th.Hash != "" {
+				hashToThreatID[th.Hash] = th.ID
+			}
 		}
 
-		// ── Store only the newly-discovered interactions ─────────────────────
-		for i, iid := range assignment.InsertIDs {
-			ix := interactions[assignment.FirstNew+i]
+		for i, ix := range interactions {
+			iid := db.HopID(intentID, branchNo, i+1)
 			if ix.Threat {
 				threatDetected = true
 			}
@@ -941,41 +952,20 @@ func (h *Handler) handleIntentWorkflow(nftInfo NFTInfo, data *intentWorkflowData
 				return fmt.Errorf("StoreNewInteraction: %v", err)
 			}
 			log.Printf("[intentWorkflow] interaction id=%s from=%s to=%s type=%s threat=%v", iid, ix.FromDID, ix.ToDID, ix.Type, ix.Threat)
-
-			// If this interaction's target is a registered tool, record (afte
-
-			if h.db.IsNewTool(ix.ToDID) && !h.db.IsNewTool(ix.FromDID) {
-				toolContacts = append(toolContacts, [2]string{ix.ToDID, ix.FromDID})
+			branch.InsertedIDs = append(branch.InsertedIDs, iid)
+			if ix.Signature != "" {
+				branch.Signatures = append(branch.Signatures, ix.Signature)
 			}
-		}
-
-		branch = &branchWriteResult{IntentID: intentID, InsertedIDs: assignment.InsertIDs, Renamed: assignment.Renamed}
-		for i := range assignment.InsertIDs {
-			ix := interactions[assignment.FirstNew+i]
-			branch.InsertedKeys = append(branch.InsertedKeys, db.HopKey{Signature: ix.Signature, To: ix.ToDID})
 		}
 		if branch.isEmpty() {
 			return nil
 		}
 
 		// ── Store/merge the intent row ───────────────────────────────────────
-		// interaction_ids reflects every hop stored for this intent across
-		// every branch — existing rows (with any rename applied) plus what
-		// this call just inserted — not just this txn's own contribution.
-		renameMap := make(map[string]string, len(assignment.Renamed))
-		for _, r := range assignment.Renamed {
-			renameMap[r.From] = r.To
-		}
-		allInteractionIDs = make([]string, 0, len(existingHops)+len(assignment.InsertIDs))
-		for _, row := range existingHops {
-			id := row.InteractionID
-			if newID, ok := renameMap[id]; ok {
-				id = newID
-			}
-			allInteractionIDs = append(allInteractionIDs, id)
-		}
-		allInteractionIDs = append(allInteractionIDs, assignment.InsertIDs...)
-		insertedCount = len(assignment.InsertIDs)
+		// interaction_ids lists every hop stored for this intent, branch by
+		// branch, not just this txn's.
+		allInteractionIDs = append(existingIDs, branch.InsertedIDs...)
+		db.SortHopIDs(intentID, allInteractionIDs)
 
 		flowType = detectFlowTypeFromExtracts(interactions)
 		if isNewIntent {
@@ -994,39 +984,28 @@ func (h *Handler) handleIntentWorkflow(nftInfo NFTInfo, data *intentWorkflowData
 		return nil, fmt.Errorf("handleIntentWorkflow: %v", err)
 	}
 
-	for _, tc := range toolContacts {
-		if err := h.db.AddAgentToToolList(tc[0], tc[1]); err != nil {
-			log.Printf("[intentWorkflow] AddAgentToToolList tool=%s agent=%s: %v", tc[0], tc[1], err)
-		}
-	}
-
 	// Server_out evidence for these hops usually arrived before them, when
 	// there was no intent to record it against. Record it now.
-	if branch != nil {
-		signatures := make([]string, 0, len(branch.InsertedKeys))
-		for _, k := range branch.InsertedKeys {
-			if k.Signature == "" {
-				continue
-			}
-			signatures = append(signatures, k.Signature)
-			if n, err := h.db.RecordResourcesForRequest(k.Signature); err != nil {
-				log.Printf("[resources] intent=%s signature=%s FAILED: %v", intentID, k.Signature, err)
-			} else if n > 0 {
-				log.Printf("[resources] intent=%s signature=%s recorded %d access(es)", intentID, k.Signature, n)
-			}
+	for _, sig := range branch.Signatures {
+		if n, err := h.db.RecordResourcesForRequest(sig); err != nil {
+			log.Printf("[resources] intent=%s signature=%s FAILED: %v", intentID, sig, err)
+		} else if n > 0 {
+			log.Printf("[resources] intent=%s signature=%s recorded %d access(es)", intentID, sig, n)
 		}
-		// Same for warnings: evidence that arrived first is only matched now.
-		if len(signatures) > 0 {
-			h.recomputeWarnings(signatures, "", "")
-		}
+	}
+	// Same for the tools these hops reached and for warnings: evidence that
+	// arrived first is only matched now.
+	h.syncTools(branch.Signatures)
+	if len(branch.Signatures) > 0 {
+		h.recomputeWarnings(branch.Signatures, "", "")
 	}
 
 	if branch.isEmpty() {
-		log.Printf("[intentWorkflow] intent_id=%s: this txn was a fully duplicate replay of hops already stored, nothing new to save", intentID)
+		log.Printf("[intentWorkflow] intent_id=%s: txn had no interactions, nothing saved", intentID)
 		return branch, nil
 	}
-	log.Printf("[intentWorkflow] saved intent_id=%s new_interactions=%d total_interactions=%d threat=%v flowType=%s",
-		intentID, insertedCount, len(allInteractionIDs), threatDetected, flowType)
+	log.Printf("[intentWorkflow] saved intent_id=%s branch=%d interactions=%d total_interactions=%d threat=%v flowType=%s",
+		intentID, branchNo, len(branch.InsertedIDs), len(allInteractionIDs), threatDetected, flowType)
 	return branch, nil
 }
 
@@ -1223,10 +1202,20 @@ func (h *Handler) GlobalStats(c *gin.Context) {
 	c.JSON(http.StatusOK, Response{Status: true, Data: stats})
 }
 
+// GET /dashboard/v1/home-metrics
+//
+// With a period (?range=24h|7d|30d or ?from=&to=) the response also has
+// "report", the period's data for the Home page.
 func (h *Handler) HomeMetrics(c *gin.Context) {
 	orgID := c.GetString(CtxOrgID)
 	if orgID == "" {
 		c.JSON(http.StatusUnauthorized, Response{Status: false, Message: "missing org context"})
+		return
+	}
+
+	period, err := parseHomePeriod(c.Request.URL.Query(), time.Now())
+	if err != nil {
+		c.JSON(http.StatusBadRequest, Response{Status: false, Message: err.Error()})
 		return
 	}
 
@@ -1237,7 +1226,6 @@ func (h *Handler) HomeMetrics(c *gin.Context) {
 	var metrics *db.OrgMetrics
 	var agents []*db.AgentVolumeRecord
 	var unacknowledgedTotal int
-	var err error
 
 	if isAdmin {
 		metrics, err = h.db.GetOrgMetrics(orgID)
@@ -1279,24 +1267,30 @@ func (h *Handler) HomeMetrics(c *gin.Context) {
 		})
 	}
 
-	c.JSON(http.StatusOK, Response{
-		Status: true,
-		Data: gin.H{
-			"agentCount":                 metrics.AgentCount,
-			"intentCount":                metrics.IntentCount,
-			"interactionsCount":          metrics.InteractionsCount,
-			"threatCount":                metrics.ThreatCount,
-			"appCount":                   metrics.AppCount,
-			"agentCount24hChange":        metrics.AgentCount24hChange,
-			"intentCount24hChange":       metrics.IntentCount24hChange,
-			"interactionsCount24hChange": metrics.InteractionsCount24hChange,
-			"threatCount24hChange":       metrics.ThreatCount24hChange,
-			"appCount24hChange":          metrics.AppCount24hChange,
-			"agentList":                  agentList,
-			"flowEnabled":                metrics.AgentCount > 0,
-			"unacknowledgedTotal":        unacknowledgedTotal,
-		},
-	})
+	data := gin.H{
+		"agentCount":                 metrics.AgentCount,
+		"intentCount":                metrics.IntentCount,
+		"interactionsCount":          metrics.InteractionsCount,
+		"threatCount":                metrics.ThreatCount,
+		"appCount":                   metrics.AppCount,
+		"agentCount24hChange":        metrics.AgentCount24hChange,
+		"intentCount24hChange":       metrics.IntentCount24hChange,
+		"interactionsCount24hChange": metrics.InteractionsCount24hChange,
+		"threatCount24hChange":       metrics.ThreatCount24hChange,
+		"appCount24hChange":          metrics.AppCount24hChange,
+		"agentList":                  agentList,
+		"flowEnabled":                metrics.AgentCount > 0,
+		"unacknowledgedTotal":        unacknowledgedTotal,
+	}
+	if period != nil {
+		report, err := h.db.GetHomeReport(c.Request.Context(), orgID, callerScope(c), *period, h.criticalCodes())
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to build report: %v", err)})
+			return
+		}
+		data["report"] = h.homeReportJSON(report, *period)
+	}
+	c.JSON(http.StatusOK, Response{Status: true, Data: data})
 }
 
 func (h *Handler) InteractionsList(c *gin.Context) {
@@ -2274,47 +2268,6 @@ func (h *Handler) UpdateProfile(c *gin.Context) {
 	c.JSON(http.StatusOK, Response{Status: true, Message: "Profile updated successfully"})
 }
 
-func (h *Handler) AppRegistration(c *gin.Context) {
-	var req struct {
-		ToolName string `json:"tool_name"`
-		ToolID   string `json:"tool_id"`
-	}
-	if err := c.ShouldBindJSON(&req); err != nil || req.ToolName == "" || req.ToolID == "" {
-		c.JSON(http.StatusBadRequest, Response{Status: false, Message: "tool_name and tool_id are required"})
-		return
-	}
-	// A tool already stored locally is not re-sent to the admin server.
-	// (IsNewTool reports whether the DID is already in new_tools.)
-	if h.db.IsNewTool(req.ToolID) {
-		log.Printf("[AppRegistration] tool already registered tool_id=%s", req.ToolID)
-		c.JSON(http.StatusOK, Response{Status: true, Message: "app registered successfully"})
-		return
-	}
-
-	// Register with the admin server first; the tool is only stored locally
-	// once the admin server has accepted it. The admin server accepts
-	// duplicates, so if the local insert below fails a retry recovers.
-	if err := h.callRegisterTool(req.ToolID, req.ToolName); err != nil {
-		var rejected *adminRejectedError
-		if errors.As(err, &rejected) {
-			log.Printf("[AppRegistration] admin server rejected tool_id=%s: %s", req.ToolID, rejected.message)
-			c.JSON(http.StatusConflict, Response{Status: false, Message: rejected.message})
-			return
-		}
-		log.Printf("[AppRegistration] admin server error tool_id=%s err=%v", req.ToolID, err)
-		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to register app: %v", err)})
-		return
-	}
-
-	if err := h.db.StoreNewTool(req.ToolID, req.ToolName, h.orgID); err != nil {
-		log.Printf("[AppRegistration] local store error tool_id=%s err=%v", req.ToolID, err)
-		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to register app: %v", err)})
-		return
-	}
-	log.Printf("[AppRegistration] registered app tool_id=%s tool_name=%s", req.ToolID, req.ToolName)
-	c.JSON(http.StatusOK, Response{Status: true, Message: "app registered successfully"})
-}
-
 func (h *Handler) RevokeAgent(c *gin.Context) {
 	if !c.GetBool(CtxIsAdmin) {
 		c.JSON(http.StatusForbidden, Response{Status: false, Message: "admin access required"})
@@ -2339,7 +2292,7 @@ func (h *Handler) RevokeAgent(c *gin.Context) {
 		return
 	}
 	b, _ := json.Marshal(map[string]string{"agent_id": req.AgentDID})
-	resp, err := http.Post(endpoint, "application/json", bytes.NewReader(b))
+	resp, err := h.postAdminServer(adminSlowHTTP, endpoint, "application/json", bytes.NewReader(b))
 	if err != nil {
 		log.Printf("[RevokeAgent] admin server http error agent_did=%s err=%v", req.AgentDID, err)
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to reach admin server: %v", err)})
@@ -2392,15 +2345,15 @@ func (h *Handler) UnrevokeAgent(c *gin.Context) {
 
 	// Call admin server first to flip is_active = true on the agent — the local DB
 	// is only written once we know the admin server (the real enforcement point)
-	// actually accepted the whitelist, so the two never disagree.
-	endpoint, err := joinURL(h.adminServiceURL, "agent-admin", "v1", "whitelist")
+	// actually accepted the safelist, so the two never disagree.
+	endpoint, err := joinURL(h.adminServiceURL, "agent-admin", "v1", "safelist")
 	if err != nil {
 		log.Printf("[UnrevokeAgent] admin server url error agent_did=%s err=%v", req.AgentDID, err)
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to reach admin server: %v", err)})
 		return
 	}
 	b, _ := json.Marshal(map[string]string{"agent_id": req.AgentDID})
-	resp, err := http.Post(endpoint, "application/json", bytes.NewReader(b))
+	resp, err := h.postAdminServer(adminSlowHTTP, endpoint, "application/json", bytes.NewReader(b))
 	if err != nil {
 		log.Printf("[UnrevokeAgent] admin server http error agent_did=%s err=%v", req.AgentDID, err)
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to reach admin server: %v", err)})
@@ -2419,15 +2372,15 @@ func (h *Handler) UnrevokeAgent(c *gin.Context) {
 		return
 	}
 	if !adminResp.Status {
-		log.Printf("[UnrevokeAgent] admin server rejected whitelist agent_did=%s message=%s", req.AgentDID, adminResp.Message)
+		log.Printf("[UnrevokeAgent] admin server rejected safelist agent_did=%s message=%s", req.AgentDID, adminResp.Message)
 		c.JSON(http.StatusBadRequest, Response{Status: false, Message: adminResp.Message})
 		return
 	}
 
 	// Admin server confirmed — now mark unrevoked locally.
 	if err := h.db.UnrevokeAgent(req.AgentDID); err != nil {
-		log.Printf("[UnrevokeAgent] db error agent_did=%s err=%v (admin server already whitelisted it — states now out of sync)", req.AgentDID, err)
-		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("admin server whitelisted the agent but local update failed: %v", err)})
+		log.Printf("[UnrevokeAgent] db error agent_did=%s err=%v (admin server already safelisted it — states now out of sync)", req.AgentDID, err)
+		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("admin server safelisted the agent but local update failed: %v", err)})
 		return
 	}
 
@@ -2435,7 +2388,7 @@ func (h *Handler) UnrevokeAgent(c *gin.Context) {
 	c.JSON(http.StatusOK, Response{Status: true, Message: adminResp.Message})
 }
 
-// UpdateUserStatus revokes (is_active=false) or whitelists (is_active=true) a
+// UpdateUserStatus revokes (is_active=false) or safelists (is_active=true) a
 // user by email. The admin server applies it to every DID the user holds and
 // to DIDs they register later. User status lives only on the admin server, so
 // nothing is written locally.
@@ -2482,7 +2435,7 @@ func (h *Handler) UpdateUserStatus(c *gin.Context) {
 
 	msg := "user revoked"
 	if *req.IsActive {
-		msg = "user whitelisted"
+		msg = "user safelisted"
 	}
 	log.Printf("[UpdateUserStatus] email=%s is_active=%t", req.Email, *req.IsActive)
 	c.JSON(http.StatusOK, Response{Status: true, Message: msg, Data: gin.H{"email": req.Email, "is_active": *req.IsActive}})
@@ -2801,12 +2754,13 @@ func (h *Handler) ToolsList(c *gin.Context) {
 	list := make([]gin.H, 0, len(tools))
 	for _, t := range tools {
 		list = append(list, gin.H{
-			"toolDID":           t.DID,
+			"toolDID":           t.KeyHash, // same as keyHash, kept for the dashboard
+			"keyHash":           t.KeyHash,
 			"toolName":          t.Name,
 			"totalInteractions": t.TotalInteractions,
-			"totalThreats":      t.TotalThreats,
-			"totalIntents":      t.TotalIntents,
-			"score":             t.Score,
+			"totalThreats":      len(t.Incidents),
+			"totalIntents":      len(t.Intents),
+			"score":             t.Score(),
 		})
 	}
 
@@ -2893,7 +2847,7 @@ func (h *Handler) UserInfo(c *gin.Context) {
 		return
 	}
 
-	// Revoked / whitelisted state lives on the admin server, keyed by the
+	// Revoked / safelisted state lives on the admin server, keyed by the
 	// user's DID. It is asked while the queries below run. If it doesn't
 	// answer within adminStatusTimeout (or the call fails) the profile still
 	// renders, with status statusNoDetail. A user with no DID yet was never
@@ -3165,20 +3119,29 @@ func accountInfoError(ctx context.Context, c *gin.Context, what string, err erro
 	c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("%s: %v", what, err)})
 }
 
+// toolKeyParam reads the tool's key hash: ?keyHash=, or ?toolDID= as the
+// dashboard sends it.
+func toolKeyParam(c *gin.Context) string {
+	if k := c.Query("keyHash"); k != "" {
+		return k
+	}
+	return c.Query("toolDID")
+}
+
 func (h *Handler) ToolInfo(c *gin.Context) {
 	orgID := c.GetString(CtxOrgID)
 
-	// Accept either ?toolDID= or ?name= — whichever is provided.
-	query := c.Query("toolDID")
+	// Accept either ?keyHash= or ?name= — whichever is provided.
+	query := toolKeyParam(c)
 	if query == "" {
 		query = c.Query("name")
 	}
 	if query == "" {
-		c.JSON(http.StatusBadRequest, Response{Status: false, Message: "toolDID or name is required"})
+		c.JSON(http.StatusBadRequest, Response{Status: false, Message: "keyHash or name is required"})
 		return
 	}
 
-	tool, err := h.db.GetToolByNameOrDID(query, orgID)
+	tool, err := h.db.GetTool(query, orgID)
 	if err != nil {
 		c.JSON(http.StatusNotFound, Response{Status: false, Message: "tool not found"})
 		return
@@ -3196,12 +3159,12 @@ func (h *Handler) ToolInfo(c *gin.Context) {
 	}
 
 	// Interactions
-	totalInteractions, err := h.db.CountInteractionsByTool(tool.DID, orgID)
+	totalInteractions, err := h.db.CountInteractionsByTool(tool.KeyHash, orgID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to count interactions: %v", err)})
 		return
 	}
-	interactions, err := h.db.GetInteractionsByTool(tool.DID, orgID, pageSize, (interactionsPage-1)*pageSize)
+	interactions, err := h.db.GetInteractionsByTool(tool.KeyHash, orgID, pageSize, (interactionsPage-1)*pageSize)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to fetch interactions: %v", err)})
 		return
@@ -3226,12 +3189,12 @@ func (h *Handler) ToolInfo(c *gin.Context) {
 	}
 
 	// Intents
-	totalIntents, err := h.db.CountIntentsByTool(tool.DID, orgID)
+	totalIntents, err := h.db.CountIntentsByTool(tool.KeyHash, orgID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to count intents: %v", err)})
 		return
 	}
-	intents, err := h.db.GetIntentsByTool(tool.DID, orgID, pageSize, (intentsPage-1)*pageSize)
+	intents, err := h.db.GetIntentsByTool(tool.KeyHash, orgID, pageSize, (intentsPage-1)*pageSize)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to fetch intents: %v", err)})
 		return
@@ -3240,13 +3203,14 @@ func (h *Handler) ToolInfo(c *gin.Context) {
 	c.JSON(http.StatusOK, Response{
 		Status: true,
 		Data: gin.H{
-			"toolDID":           tool.DID,
+			"toolDID":           tool.KeyHash, // same as keyHash, kept for the dashboard
+			"keyHash":           tool.KeyHash,
 			"toolName":          tool.Name,
 			"totalInteractions": tool.TotalInteractions,
-			"totalThreats":      tool.TotalThreats,
-			"totalIntents":      tool.TotalIntents,
-			"totalAgents":       tool.TotalAgents,
-			"score":             tool.Score,
+			"totalThreats":      len(tool.Incidents),
+			"totalIntents":      len(tool.Intents),
+			"totalAgents":       len(tool.AgentsList),
+			"score":             tool.Score(),
 			"lastInteractedAt":  tool.LastInteractedAt,
 			"interactions": gin.H{
 				"list":       interactionList,
@@ -3275,15 +3239,7 @@ func (h *Handler) callRegisterUser(userID, email, apiKey string) error {
 		"agent-admin", "v1", "users")
 }
 
-// callRegisterTool registers a tool's DID and name with the admin server. It
-// fails when the admin server rejects the tool.
-func (h *Handler) callRegisterTool(toolID, toolName string) error {
-	return h.postAdmin("callRegisterTool",
-		map[string]string{"tool_id": toolID, "tool_name": toolName},
-		"agent-admin", "v1", "tools", "register")
-}
-
-// adminUserStatus reports whether a user ID is active (whitelisted) on the
+// adminUserStatus reports whether a user ID is active (safelisted) on the
 // admin server. The admin server answers false for a user ID it doesn't know.
 func (h *Handler) adminUserStatus(ctx context.Context, userID string) (bool, error) {
 	var active bool
@@ -3292,7 +3248,7 @@ func (h *Handler) adminUserStatus(ctx context.Context, userID string) (bool, err
 	return active, err
 }
 
-// setAdminUserStatus whitelists (isActive=true) or revokes (isActive=false) a
+// setAdminUserStatus safelists (isActive=true) or revokes (isActive=false) a
 // user, addressed by email, on the admin server. found is false when the
 // admin server has no such user.
 func (h *Handler) setAdminUserStatus(email string, isActive bool) (found bool, err error) {
@@ -3324,7 +3280,7 @@ func (h *Handler) callAdmin(ctx context.Context, tag, method string, payload, ou
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := adminHTTP.Do(req)
+	resp, err := h.doAdmin(adminHTTP, req)
 	if err != nil {
 		log.Printf("[%s] http error: %v", tag, err)
 		return fmt.Errorf("failed to reach admin server: %v", err)
@@ -3367,7 +3323,7 @@ func (h *Handler) postAdmin(tag string, payload map[string]string, path ...strin
 	log.Printf("[%s] POST %s payload=%v", tag, endpoint, redactAPIKey(payload))
 
 	b, _ := json.Marshal(payload)
-	resp, err := adminHTTP.Post(endpoint, "application/json", bytes.NewReader(b))
+	resp, err := h.postAdminServer(adminHTTP, endpoint, "application/json", bytes.NewReader(b))
 	if err != nil {
 		log.Printf("[%s] http error: %v", tag, err)
 		return fmt.Errorf("failed to reach admin server: %v", err)
@@ -3418,7 +3374,7 @@ func (h *Handler) callRegisterAdmin(username, org, email, password string) (stri
 	log.Printf("[callRegisterAdmin] POST %s username=%q org=%q email=%q", endpoint, username, org, email)
 
 	b, _ := json.Marshal(map[string]string{"username": username, "org": org, "email": email, "password": password})
-	resp, err := http.Post(endpoint, "application/json", bytes.NewReader(b))
+	resp, err := h.postAdminServer(adminSlowHTTP, endpoint, "application/json", bytes.NewReader(b))
 	if err != nil {
 		log.Printf("[callRegisterAdmin] http error: %v", err)
 		return "", fmt.Errorf("callRegisterAdmin: http post: %v", err)
@@ -3470,7 +3426,7 @@ func (h *Handler) callCreateAgent(agentName, policy, creatorDID, orgID, agentDID
 	if err != nil {
 		return "", fmt.Errorf("callCreateAgent: %v", err)
 	}
-	resp, err := http.Post(endpoint, mw.FormDataContentType(), &buf)
+	resp, err := h.postAdminServer(adminSlowHTTP, endpoint, mw.FormDataContentType(), &buf)
 	if err != nil {
 		return "", fmt.Errorf("callCreateAgent: http post: %v", err)
 	}
@@ -3516,7 +3472,7 @@ func (h *Handler) callUpdateAgent(agentName, agentID, policy, adminDID, orgID st
 	if err != nil {
 		return fmt.Errorf("callUpdateAgent: %v", err)
 	}
-	resp, err := http.Post(endpoint, mw.FormDataContentType(), &buf)
+	resp, err := h.postAdminServer(adminSlowHTTP, endpoint, mw.FormDataContentType(), &buf)
 	if err != nil {
 		return fmt.Errorf("callUpdateAgent: http post: %v", err)
 	}
@@ -4534,25 +4490,23 @@ func (h *Handler) AgentLHIScores(c *gin.Context) {
 	}})
 }
 
-// GET /dashboard/v1/tool-agent-scores?toolDID=...
-// Returns, for every agent that has ever contacted this tool (new_tools.agents_list,
-// populated in handleIntentWorkflow), that agent's name plus its intent/policy/
-// hallucination/trust scores against this specific tool — sourced from the
-// cbac-service lhi-scores endpoint and filtered down to the entry matching
-// this tool's name.
+// GET /dashboard/v1/tool-agent-scores?keyHash=...
+// Returns, for every agent that has called this tool (new_tools.agents_list),
+// that agent's name plus its intent/policy/hallucination/trust scores against
+// this specific tool, from the cbac-service lhi-scores endpoint.
 func (h *Handler) ToolAgentScores(c *gin.Context) {
-	toolDID := c.Query("toolDID")
-	orgID := c.GetString(CtxOrgID)
-	if toolDID == "" {
-		c.JSON(http.StatusBadRequest, Response{Status: false, Message: "toolDID is required"})
+	key := toolKeyParam(c)
+	if key == "" {
+		c.JSON(http.StatusBadRequest, Response{Status: false, Message: "keyHash is required"})
 		return
 	}
 
-	toolName, agentDIDs, err := h.db.GetToolAgentsList(toolDID, orgID)
+	tool, err := h.db.GetTool(key, c.GetString(CtxOrgID))
 	if err != nil {
 		c.JSON(http.StatusNotFound, Response{Status: false, Message: "tool not found"})
 		return
 	}
+	agentDIDs := tool.AgentsList
 
 	type toolAgentScore struct {
 		AgentDID           string  `json:"agentDID"`
@@ -4575,15 +4529,11 @@ func (h *Handler) ToolAgentScores(c *gin.Context) {
 				AgentDID:  agentDID,
 				AgentName: h.resolveActorName(agentDID, ""),
 			}
-			// Each agent's score list covers every callee it has talked to —
-			// pick the entry for this tool specifically. Match on the tool's
-			// DID (mcp_did) rather than its display name: the cbac-service's
-			// callee_name isn't guaranteed to line up with new_tools.name.
-			// Note: DID-tagged entries come back with callee_type "mcp_tool"
-			// (not "tool"), so key off mcp_did alone rather than also
-			// requiring callee_type == "tool".
+			// Each agent's score list covers every callee it has talked to.
+			// Pick this tool's entry by name: the tool has no DID to match
+			// mcp_did with. Its callee_type is "tool" or "mcp_tool".
 			for _, s := range agentScores[agentDID] {
-				if s.MCPDID != "" && s.MCPDID == toolDID {
+				if strings.Contains(s.CalleeType, "tool") && strings.EqualFold(s.CalleeName, tool.Name) {
 					item.IntentScore = s.IntentScore
 					item.PolicyScore = s.PolicyScore
 					item.HallucinationScore = s.HallucinationScore
@@ -4596,8 +4546,9 @@ func (h *Handler) ToolAgentScores(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, Response{Status: true, Data: gin.H{
-		"toolDID":  toolDID,
-		"toolName": toolName,
+		"toolDID":  tool.KeyHash, // same as keyHash, kept for the dashboard
+		"keyHash":  tool.KeyHash,
+		"toolName": tool.Name,
 		"agents":   result,
 	}})
 }

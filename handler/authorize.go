@@ -130,8 +130,7 @@ func (h *Handler) callAuthorizeAction(agentID, actionIntent string, agentEnvelop
 		return false, "", fmt.Errorf("callAuthorizeAction: marshal request: %v", err)
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Post(endpoint, "application/json", bytes.NewReader(b))
+	resp, err := h.postAdminServer(newAdminClient(30*time.Second), endpoint, "application/json", bytes.NewReader(b))
 	if err != nil {
 		return false, "", fmt.Errorf("callAuthorizeAction: http post: %v", err)
 	}

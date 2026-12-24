@@ -10,10 +10,6 @@ import (
 	"github.com/lib/pq"
 )
 
-// warningsLockNamespace is the pg_advisory_xact_lock namespace serializing
-// RecomputeWarnings. Distinct from intentLockNamespace.
-const warningsLockNamespace = 7302
-
 // WarningFact is one auth_evidence row of an interaction, with what the
 // warning rules need to know about it. An interaction with no evidence has a
 // single fact with only InteractionID and Time set, so its warnings still get
@@ -47,7 +43,7 @@ func (d *DB) GetWarningCountsByIntent(intentIDs []string) (map[string][]WarningC
 		return out, nil
 	}
 	rows, err := d.conn.Query(`
-		SELECT ni.intent_id, w.code, COUNT(*)
+		SELECT ni.intent_id, w.code, COUNT(DISTINCT COALESCE(NULLIF(ni.signature, ''), ni.interaction_id))
 		FROM new_interactions ni
 		CROSS JOIN LATERAL unnest(ni.warning_codes) AS w(code)
 		WHERE ni.intent_id = ANY($1)
@@ -75,7 +71,7 @@ func (d *DB) GetWarningCountsByIntent(intentIDs []string) (map[string][]WarningC
 // GetAgentInfo counts threats over.
 func (d *DB) GetWarningCountsByInitiator(did string) ([]WarningCount, error) {
 	rows, err := d.conn.Query(`
-		SELECT w.code, COUNT(*)
+		SELECT w.code, COUNT(DISTINCT COALESCE(NULLIF(ni.signature, ''), ni.interaction_id))
 		FROM new_interactions ni
 		CROSS JOIN LATERAL unnest(ni.warning_codes) AS w(code)
 		WHERE ni.initiator_did = $1
@@ -98,34 +94,56 @@ func (d *DB) GetWarningCountsByInitiator(did string) ([]WarningCount, error) {
 	return out, rows.Err()
 }
 
+// recomputeChunkSize is how many signatures one recompute transaction covers.
+// A variable so the tests can make chunks small.
+var recomputeChunkSize = 500
+
 // RecomputeWarnings rebuilds warning_codes for every interaction in scope:
 //
 //   - interactions whose signature is in signatures,
 //   - interactions that called resourceID (when not ""),
-//   - interactions that used credentialID (when not ""),
-//   - plus every interaction sharing a credential with any of the above, since
-//     credential-wide rules (5105, 5108) can change for them too.
+//   - interactions that used credentialID (when not "").
+//
+// Only those. New evidence for a request can't change the warnings of other
+// requests that used the same credential: 5101 and 5104 depend on the
+// request's own evidence, 5107 on the credential's status (which recomputes
+// by credentialID when it changes), and 5108 compares the request's own time
+// with the credential's first use. The one rule that did change with other
+// requests, 5105 (shared key: how many resources a credential reaches), is
+// disabled. Turning it back on needs those requests recomputed as well, or
+// they keep an outdated 5105 until something else recomputes them.
+//
+// The scope is done in chunks of recomputeChunkSize signatures, one
+// transaction each, so a large scope (a credential used thousands of times,
+// the startup backfill) never holds thousands of row locks at once.
 //
 // compute is given each interaction's facts and returns the codes it should
-// carry. The whole run holds one advisory lock, so two recomputes never
-// interleave: callers commit their own writes first, and whichever recompute
-// runs second reads both. Returns how many interactions changed.
+// carry. Returns how many interactions changed. On an error the chunks before
+// it stay committed: each one is complete in itself.
 func (d *DB) RecomputeWarnings(signatures []string, resourceID, credentialID string, compute func(facts []WarningFact) []int64) (int, error) {
+	scope, err := d.warningScope(signatures, resourceID, credentialID)
+	if err != nil {
+		return 0, fmt.Errorf("warning scope: %w", err)
+	}
+	changed := 0
+	for start := 0; start < len(scope); start += recomputeChunkSize {
+		n, err := d.recomputeWarningChunk(scope[start:min(start+recomputeChunkSize, len(scope))], compute)
+		changed += n
+		if err != nil {
+			return changed, err
+		}
+	}
+	return changed, nil
+}
+
+// warningScope returns the signatures RecomputeWarnings covers, sorted. Read
+// without any lock: the chunks lock what they change.
+func (d *DB) warningScope(signatures []string, resourceID, credentialID string) ([]string, error) {
 	if signatures == nil {
 		signatures = []string{}
 	}
-	tx, err := d.conn.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback() // no-op after Commit
-
-	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock($1, 0)`, warningsLockNamespace); err != nil {
-		return 0, fmt.Errorf("lock warnings: %w", err)
-	}
-
-	rows, err := tx.Query(`
-		WITH seed AS (
+	rows, err := d.conn.Query(`
+		SELECT sig FROM (
 			SELECT unnest($1::text[]) AS sig
 			UNION
 			SELECT e.request_id FROM auth_evidence e
@@ -133,28 +151,75 @@ func (d *DB) RecomputeWarnings(signatures []string, resourceID, credentialID str
 			WHERE $2 <> '' AND e.source = 'server_out' AND COALESCE(e.destination, '') <> '' AND r.resource_id = $2
 			UNION
 			SELECT request_id FROM auth_evidence WHERE $3 <> '' AND credential_id = $3
-		),
-		seed_creds AS (
+		) s
+		WHERE sig <> ''
+		ORDER BY sig`,
+		pq.Array(signatures), resourceID, credentialID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// recomputeWarningChunk recomputes the interactions of sigs in one
+// transaction.
+//
+// It locks those interaction rows first, in interaction_id order, then reads
+// their facts. Two recomputes of the same interaction so run one after the
+// other, and the second reads everything the first saw plus whatever was
+// committed meanwhile, so an older result never overwrites a newer one.
+// Callers commit their own write before recomputing. Recomputes of different
+// interactions don't wait for each other, and the fixed order means two
+// overlapping chunks queue rather than deadlock.
+func (d *DB) recomputeWarningChunk(sigs []string, compute func(facts []WarningFact) []int64) (int, error) {
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback() // no-op after Commit
+
+	if _, err := tx.Exec(`
+		SELECT 1 FROM new_interactions
+		WHERE signature = ANY($1)
+		ORDER BY interaction_id
+		FOR UPDATE`, pq.Array(sigs)); err != nil {
+		return 0, fmt.Errorf("lock interactions: %w", err)
+	}
+
+	// Credential facts are over all of a credential's evidence, not only this
+	// chunk's. resource_for_url runs once per distinct destination rather than
+	// once per row: a key used thousands of times calls only a few URLs.
+	rows, err := tx.Query(`
+		WITH creds AS (
 			SELECT DISTINCT credential_id FROM auth_evidence
-			WHERE request_id IN (SELECT sig FROM seed) AND COALESCE(credential_id, '') <> ''
+			WHERE request_id = ANY($1) AND COALESCE(credential_id, '') <> ''
 		),
-		scope AS (
-			SELECT sig FROM seed
-			UNION
-			SELECT request_id FROM auth_evidence WHERE credential_id IN (SELECT credential_id FROM seed_creds)
+		cred_first AS (
+			SELECT credential_id, MIN(observed_at) AS first_use
+			FROM auth_evidence
+			WHERE credential_id IN (SELECT credential_id FROM creds)
+			GROUP BY credential_id
 		),
-		scope_creds AS (
-			SELECT DISTINCT credential_id FROM auth_evidence
-			WHERE request_id IN (SELECT sig FROM scope) AND COALESCE(credential_id, '') <> ''
+		cred_dest AS (
+			SELECT DISTINCT credential_id, destination FROM auth_evidence
+			WHERE credential_id IN (SELECT credential_id FROM creds)
+			  AND source = 'server_out' AND COALESCE(destination, '') <> ''
 		),
-		cred AS (
-			SELECT e.credential_id,
-			       COUNT(DISTINCT r.resource_id) FILTER (WHERE e.source = 'server_out' AND r.resource_id <> '') AS resource_count,
-			       MIN(e.observed_at) AS first_use
-			FROM auth_evidence e
-			CROSS JOIN LATERAL resource_for_url(e.destination) r
-			WHERE e.credential_id IN (SELECT credential_id FROM scope_creds)
-			GROUP BY e.credential_id
+		cred_res AS (
+			SELECT cd.credential_id, COUNT(DISTINCT r.resource_id) FILTER (WHERE r.resource_id <> '') AS resource_count
+			FROM cred_dest cd
+			CROSS JOIN LATERAL resource_for_url(cd.destination) r
+			GROUP BY cd.credential_id
 		)
 		SELECT ni.interaction_id, ni.time,
 		       -- Only server_out names a called service: server_in carries the
@@ -163,15 +228,16 @@ func (d *DB) RecomputeWarnings(signatures []string, resourceID, credentialID str
 		       COALESCE(r.trust_status, ''),
 		       COALESCE(e.auth_method, ''),
 		       COALESCE(e.credential_id, ''), COALESCE(c.status, 'active'),
-		       COALESCE(cr.resource_count, 0), cr.first_use
+		       COALESCE(cr.resource_count, 0), cf.first_use
 		FROM new_interactions ni
 		LEFT JOIN auth_evidence e ON e.request_id = ni.signature
 		LEFT JOIN LATERAL resource_for_url(e.destination) r ON TRUE
 		LEFT JOIN credentials c ON c.credential_id = e.credential_id
-		LEFT JOIN cred cr ON cr.credential_id = e.credential_id
-		WHERE ni.signature <> '' AND ni.signature IN (SELECT sig FROM scope)
+		LEFT JOIN cred_res cr ON cr.credential_id = e.credential_id
+		LEFT JOIN cred_first cf ON cf.credential_id = e.credential_id
+		WHERE ni.signature = ANY($1)
 		ORDER BY ni.interaction_id`,
-		pq.Array(signatures), resourceID, credentialID,
+		pq.Array(sigs),
 	)
 	if err != nil {
 		return 0, fmt.Errorf("load warning facts: %w", err)
