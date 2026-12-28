@@ -26,8 +26,9 @@ go run ./cmd/txnsim -v         # also print notes and middleware log tails
    intent the scenario touched:
    - `interaction_ids` matches the stored rows
    - no orphan rows or orphan threats
-   - every pending txn points at rows that exist
-   - hop ids are `<intent>-N`
+   - every stored branch has an `intent_txns` row and the other way round
+   - the intent's `chain_status` sums up its txns'
+   - hop ids are `<intent>-<branch>.<n>`
 5. Prints PASS / WARN / FAIL per scenario and writes `txnsim-out/report.json`.
 
 The fake node answers according to an `X-Sim-Rubix` request header, which the
@@ -91,7 +92,7 @@ Inside a scenario:
 - **Assert:**
   - `t.expectRows` checks exact ids and endpoints.
   - `t.expectPairs` checks endpoints only.
-  - `t.expectGone` checks that nothing survived.
+  - `t.expectTxns` checks each txn's chain status and that its hops are kept.
   - Also available: `t.Equal`, `t.Check`, `t.Warnf`, `t.Failf`.
 - **Generate ids:** use `t.NFT(name)` and `t.DID(name)`, so runs and scenarios
   never collide.

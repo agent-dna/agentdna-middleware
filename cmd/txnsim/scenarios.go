@@ -35,10 +35,10 @@ func allScenarios() []Scenario {
 		{"E11", "edge", "a tx carrying two NFTs", scMultipleNFTs},
 		{"E12", "edge", "txns naming an unregistered DID are rejected", scUnregisteredActor},
 
-		{"F01", "failure", "/tx status=false rolls back a new intent", scTxFailNew},
-		{"F02", "failure", "/tx status=false rolls back a fork and restores the trunk", scTxFailFork},
-		{"F03", "failure", "/signature failure modes roll back the txn", scSigFailureModes},
-		{"F04", "failure", "/signature failure on a fork restores the trunk", scSigFailFork},
+		{"F01", "failure", "/tx status=false marks a new intent's txn failed and keeps it", scTxFailNew},
+		{"F02", "failure", "/tx status=false on a fork marks only that txn failed", scTxFailFork},
+		{"F03", "failure", "/signature failure modes mark the txn failed", scSigFailureModes},
+		{"F04", "failure", "/signature failure on a fork marks only that txn failed", scSigFailFork},
 		{"F05", "failure", "/signature response that isn't JSON", scSigNonJSON},
 		{"F06", "failure", "txn that is never signed", scNeverSigned},
 		{"F07", "failure", "/signature for an unknown request id", scSigUnknownID},
@@ -47,9 +47,9 @@ func allScenarios() []Scenario {
 		{"F10", "failure", "Rubix node answers /tx with HTTP 500", scNode500},
 		{"F11", "failure", "Rubix node answers /tx with non-JSON", scTxNonJSON},
 		{"F12", "failure", "Rubix node answers /tx without result.id", scTxEmptyID},
-		{"F13", "failure", "earlier txn's signature fails after a later txn forked it", scInterleavedRollback},
-		{"F14", "failure", "rolled-back txn leaves no threat rows (new intent)", scThreatRollbackNew},
-		{"F15", "failure", "rolled-back threatening fork clears the intent's threat flag", scThreatRollbackFork},
+		{"F13", "failure", "earlier txn's signature fails after a later txn forked it", scInterleavedFailure},
+		{"F14", "failure", "failed txn keeps its threat rows", scThreatFailNew},
+		{"F15", "failure", "failed threatening fork still flags the intent", scThreatFailFork},
 		{"F16", "failure", "both branches of a fork fail their signature in turn", scBothBranchesFail},
 
 		{"C01", "concurrency", "30 different intents in parallel", scParallelIntents},
@@ -124,9 +124,9 @@ func (t *T) threats(intentID string) []ThreatRow {
 	return r
 }
 
-func (t *T) pending(intentID string) []PendingRow {
-	r, err := t.h.Pending(intentID)
-	t.Must(err, "read pending_branches")
+func (t *T) txns(intentID string) []TxnRow {
+	r, err := t.h.Txns(intentID)
+	t.Must(err, "read intent_txns")
 	return r
 }
 
@@ -186,19 +186,29 @@ func (t *T) expectPairs(intentID, context string, want []pair) bool {
 	return false
 }
 
-// expectGone checks nothing of intentID survived (rows, intent, threats,
-// pending tracking).
-func (t *T) expectGone(intentID, context string) bool {
-	rows := t.rows(intentID)
-	in := t.intentRow(intentID)
-	th := t.threats(intentID)
-	pd := t.pending(intentID)
-	if len(rows) == 0 && in == nil && len(th) == 0 && len(pd) == 0 {
-		return true
+// expectTxns checks the intent's txns have these chain statuses, in branch
+// order, and that each stored hops hops: whatever the outcome, nothing is
+// deleted.
+func (t *T) expectTxns(intentID, context string, hops int, statuses ...int) []TxnRow {
+	txns := t.txns(intentID)
+	got := make([]int, len(txns))
+	perBranch := map[string]int{}
+	for i, x := range txns {
+		got[i] = x.Status
+		t.Check(x.Status != 1 || x.TxID != "", "%s: txn %d is successful without a transaction id", context, x.Branch)
+		t.Check(x.Status != 2 || x.Error != "", "%s: txn %d failed without a reason", context, x.Branch)
+		t.Check(len(x.RawBody) > 0, "%s: txn %d has no raw_body", context, x.Branch)
 	}
-	t.Failf("%s, but data survived: %d interaction(s) [%s], intent row=%v, %d threat row(s), %d pending row(s)",
-		context, len(rows), idList(rows), in != nil, len(th), len(pd))
-	return false
+	t.Equal(context+": chain status per txn", got, statuses)
+	for _, r := range t.rows(intentID) {
+		tail := strings.TrimPrefix(r.ID, intentID+"-")
+		branch, _, _ := strings.Cut(tail, ".")
+		perBranch[branch]++
+	}
+	for _, x := range txns {
+		t.Equal(fmt.Sprintf("%s: hops of txn %d", context, x.Branch), perBranch[fmt.Sprint(x.Branch)], hops)
+	}
+	return txns
 }
 
 func trunkIDs(intentID string, n int) []string {
@@ -274,7 +284,7 @@ func scSimpleIntent(t *T) {
 	t.Equal("chain_depth", in.Depth, 3)
 	t.Equal("flow_type", in.Flow, "external_trigger")
 	t.Equal("threat_detected", in.Threat, false)
-	t.Equal("pending rows after confirmation", len(t.pending(nft)), 0)
+	t.expectTxns(nft, "confirmed", 3, 1)
 
 	ag, err := t.h.Agent(U)
 	t.Must(err, "read agent")
@@ -457,7 +467,7 @@ func scForkLifecycle(t *T) {
 	t.Check(res.OK, "replayed tx should still pass through to the node")
 	after := t.counts()
 	t.Equal("interactions after an exact replay", after.Interactions, before.Interactions)
-	t.Equal("pending rows after an exact replay", after.Pending, before.Pending)
+	t.Equal("txns after an exact replay", after.Txns, before.Txns+1)
 	t.expectRows(n, final)
 }
 
@@ -683,14 +693,19 @@ func scMultipleNFTs(t *T) {
 // ── Failure paths ─────────────────────────────────────────────────────────────
 
 func scTxFailNew(t *T) {
-	U, A := t.h.user.DID, t.Actor("a")
+	U := t.h.user.DID
 	n := t.NFT("intent")
-	res := t.intent(n, U, t.Builder("main").Chain(U, A, t.h.toolDID), "fail", "")
+	res := t.intent(n, U, t.Builder("main").Chain(U, t.Actor("a"), t.h.toolDID), "fail", "")
 	t.Check(res.Code == http.StatusOK && !res.OK, "node's status=false should pass through (HTTP %d status=%v)", res.Code, res.OK)
-	t.expectGone(n, "the node rejected the tx (status=false)")
-	if ag, _ := t.h.Agent(A); ag == nil {
-		t.Failf("the rollback removed agent %s, which was registered before the txn", shortDID(A))
+	t.expectTxns(n, "the node rejected the tx (status=false)", 3, 2)
+
+	d, err := t.h.Login(t.h.user.Email, t.h.user.Password)
+	t.Must(err, "dashboard login")
+	in := findIntent(t, d, n)
+	if in == nil {
+		t.Fatalf("the failed intent is missing from the user's intent-list")
 	}
+	t.Equal("chainStatus in intent-list", in["chainStatus"], float64(2))
 }
 
 func scTxFailFork(t *T) {
@@ -700,7 +715,7 @@ func scTxFailFork(t *T) {
 	n := t.NFT("intent")
 	t.intent(n, U, b.Next(bb, X), "", "ok")
 	t.intent(n, U, b.Next(bb, Y), "fail", "")
-	t.expectRows(n, map[string]pair{n + "-1": {U, A}, n + "-2": {A, B}, n + "-3": {B, X}, n + "-4": {X, U}})
+	t.expectTxns(n, "/tx failed on the fork", 4, 1, 2)
 }
 
 func scSigFailureModes(t *T) {
@@ -708,7 +723,7 @@ func scSigFailureModes(t *T) {
 	for _, mode := range []string{"fail", "no-children", "empty-child", "empty-txid"} {
 		n := t.NFT(mode)
 		t.intent(n, U, t.Builder(mode).Chain(U, t.Actor("a-"+mode), t.h.toolDID), "", mode)
-		t.expectGone(n, fmt.Sprintf("signature answered %q", mode))
+		t.expectTxns(n, fmt.Sprintf("signature answered %q", mode), 3, 2)
 	}
 }
 
@@ -719,29 +734,28 @@ func scSigFailFork(t *T) {
 	n := t.NFT("intent")
 	t.intent(n, U, b.Next(bb, X), "", "ok")
 	t.intent(n, U, b.Next(bb, Y), "", "fail")
-	t.expectRows(n, map[string]pair{n + "-1": {U, A}, n + "-2": {A, B}, n + "-3": {B, X}, n + "-4": {X, U}})
-	t.Equal("pending rows", len(t.pending(n)), 0)
+	t.expectTxns(n, "/signature failed on the fork", 4, 1, 2)
 }
 
 func scSigNonJSON(t *T) {
 	U := t.h.user.DID
 	n := t.NFT("intent")
-	t.intent(n, U, t.Builder("main").Chain(U, t.Actor("a"), t.h.toolDID), "", "nonjson")
-	rows, pd := t.rows(n), t.pending(n)
-	t.Check(len(rows) == 3 && len(pd) == 1, "expected the txn to stay stored and pending (unknown outcome), got %d hops / %d pending", len(rows), len(pd))
-	if in := t.intentRow(n); in != nil && in.Status == "completed" {
-		t.Warnf("a txn whose signature outcome is unknown is shown as a completed intent, and pending_branches never expires, so nothing will ever resolve it")
-	}
+	res := t.intent(n, U, t.Builder("main").Chain(U, t.Actor("a"), t.h.toolDID), "", "nonjson")
+	txns := t.expectTxns(n, "unreadable signature response (outcome unknown)", 3, 0)
+	t.Check(len(txns) == 1 && txns[0].Error != "", "the reason the outcome is unknown was not recorded")
+
+	// A second /signature that does answer settles it.
+	_, _, err := t.h.SendSig(res.ReqID, "ok")
+	t.Must(err, "second signature")
+	txns = t.expectTxns(n, "signed again", 3, 1)
+	t.Check(len(txns) == 1 && txns[0].Error == "", "a confirmed txn still shows an error")
 }
 
 func scNeverSigned(t *T) {
 	U := t.h.user.DID
 	n := t.NFT("intent")
 	t.intent(n, U, t.Builder("main").Chain(U, t.Actor("a"), t.h.toolDID), "", "")
-	t.Equal("pending rows for an unsigned txn", len(t.pending(n)), 1)
-	if in := t.intentRow(n); in != nil && in.Status == "completed" {
-		t.Warnf("a txn that was never signed already shows as a completed intent on the dashboard; its pending_branches row has no expiry")
-	}
+	t.expectTxns(n, "never signed", 3, 0)
 }
 
 func scSigUnknownID(t *T) {
@@ -759,7 +773,7 @@ func scSigReplay(t *T) {
 	code, _, err := t.h.SendSig(res.ReqID, "fail")
 	t.Must(err, "replayed signature")
 	t.Equal("HTTP status", code, http.StatusOK)
-	t.Equal("hops after a late failure for an already-confirmed txn", len(t.rows(n)), 3)
+	t.expectTxns(n, "late failure for an already-confirmed txn", 3, 1)
 }
 
 func scNodeDown(t *T) {
@@ -767,7 +781,7 @@ func scNodeDown(t *T) {
 	n := t.NFT("intent")
 	res := t.intent(n, U, t.Builder("main").Chain(U, t.Actor("a"), t.h.toolDID), "drop", "")
 	t.Equal("proxy status when the node drops the connection", res.Code, http.StatusBadGateway)
-	t.expectGone(n, "the Rubix node never answered /tx (connection dropped) — the txn can't exist on chain")
+	t.expectTxns(n, "the node never answered /tx", 3, 2)
 }
 
 func scNode500(t *T) {
@@ -775,14 +789,7 @@ func scNode500(t *T) {
 	n := t.NFT("intent")
 	res := t.intent(n, U, t.Builder("main").Chain(U, t.Actor("a"), t.h.toolDID), "http500", "")
 	t.Equal("proxy passes the node's HTTP 500 through", res.Code, http.StatusInternalServerError)
-	t.expectGone(n, "the Rubix node failed /tx with HTTP 500")
-}
-
-func untrackedCheck(t *T, n, what string) {
-	rows, pd := t.rows(n), t.pending(n)
-	if len(rows) > 0 && len(pd) == 0 {
-		t.Failf("%s: %d hop(s) stored but not tracked in pending_branches, so no later /signature can confirm or roll them back — they stay forever looking like a confirmed intent", what, len(rows))
-	}
+	t.expectTxns(n, "the node failed /tx with HTTP 500", 3, 2)
 }
 
 func scTxNonJSON(t *T) {
@@ -790,17 +797,17 @@ func scTxNonJSON(t *T) {
 	n := t.NFT("intent")
 	res := t.intent(n, U, t.Builder("main").Chain(U, t.Actor("a"), t.h.toolDID), "nonjson", "")
 	t.Equal("proxy status", res.Code, http.StatusOK)
-	untrackedCheck(t, n, "node answered /tx with HTML")
+	t.expectTxns(n, "node answered /tx with HTML", 3, 2)
 }
 
 func scTxEmptyID(t *T) {
 	U := t.h.user.DID
 	n := t.NFT("intent")
 	t.intent(n, U, t.Builder("main").Chain(U, t.Actor("a"), t.h.toolDID), "empty-id", "")
-	untrackedCheck(t, n, "node answered /tx status=true without result.id")
+	t.expectTxns(n, "node answered /tx status=true without result.id", 3, 2)
 }
 
-func scInterleavedRollback(t *T) {
+func scInterleavedFailure(t *T) {
 	U, A, B, X, Y := t.h.user.DID, t.Actor("a"), t.Actor("b"), t.Actor("x"), t.Actor("y")
 	b := t.Builder("main")
 	bb := b.Next(b.Next(b.Root(U), A), B)
@@ -808,19 +815,14 @@ func scInterleavedRollback(t *T) {
 
 	first := t.intent(n, U, b.Next(bb, X), "", "") // submitted, not yet signed
 	t.intent(n, U, b.Next(bb, Y), "", "ok")        // forks it and is confirmed
+	t.expectTxns(n, "before the first is signed", 4, 0, 1)
 	code, _, err := t.h.SendSig(first.ReqID, "fail")
 	t.Must(err, "late signature failure")
 	t.Equal("HTTP status", code, http.StatusOK)
-
-	t.expectPairs(n, "txn1's signature failed after txn2 (confirmed) had forked it: only txn2's path should remain",
-		[]pair{{U, A}, {A, B}, {B, Y}, {Y, U}})
-	// txn2's hops keep the numbers they were stored with.
-	t.expectRows(n, map[string]pair{n + "-1": {U, A}, n + "-2": {A, B}, n + "-5": {B, Y}, n + "-6": {Y, U}})
+	t.expectTxns(n, "txn 1 failed after txn 2 was confirmed", 4, 2, 1)
 }
 
-// scBothBranchesFail: txn1 is forked by txn2 while both are unsigned; txn1
-// fails first (its shared prefix must stay for txn2), then txn2 fails too —
-// nothing may be left behind.
+// scBothBranchesFail: two unsigned txns of one intent fail in turn.
 func scBothBranchesFail(t *T) {
 	U, A, B, X, Y := t.h.user.DID, t.Actor("a"), t.Actor("b"), t.Actor("x"), t.Actor("y")
 	b := t.Builder("main")
@@ -831,35 +833,34 @@ func scBothBranchesFail(t *T) {
 	second := t.intent(n, U, b.Next(bb, Y, Code(2002), Payload("heavy COCA check failed")), "", "")
 	_, _, err := t.h.SendSig(first.ReqID, "fail")
 	t.Must(err, "first signature failure")
-	t.expectRows(n, map[string]pair{n + "-1": {U, A}, n + "-2": {A, B}, n + "-5": {B, Y}, n + "-6": {Y, U}})
+	t.expectTxns(n, "first failed", 4, 2, 0)
 	_, _, err = t.h.SendSig(second.ReqID, "fail")
 	t.Must(err, "second signature failure")
-	t.expectGone(n, "both txns of the intent failed their signature")
-	t.Equal("threat rows left", len(t.threats(n)), 0)
+	t.expectTxns(n, "both failed", 4, 2, 2)
+	t.Equal("threat rows kept", len(t.threats(n)), 1)
 }
 
-func scThreatRollbackNew(t *T) {
+func scThreatFailNew(t *T) {
 	U := t.h.user.DID
 	b := t.Builder("main")
 	a := b.Next(b.Root(U), t.Actor("a"), Code(2001), Payload("not whitelisted"))
 	n := t.NFT("intent")
 	t.intent(n, U, b.Next(a, t.h.toolDID), "", "fail")
-	t.expectGone(n, "the threatening txn's signature failed")
+	t.expectTxns(n, "the threatening txn's signature failed", 3, 2)
+	t.Equal("threat rows kept", len(t.threats(n)), 1)
 }
 
-func scThreatRollbackFork(t *T) {
+func scThreatFailFork(t *T) {
 	U, A, B, X, Y := t.h.user.DID, t.Actor("a"), t.Actor("b"), t.Actor("x"), t.Actor("y")
 	b := t.Builder("main")
 	bb := b.Next(b.Next(b.Root(U), A), B)
 	n := t.NFT("intent")
 	t.intent(n, U, b.Next(bb, X), "", "ok")
 	t.intent(n, U, b.Next(bb, Y, Code(2002), Payload("heavy COCA check failed")), "", "fail")
-
-	t.expectRows(n, map[string]pair{n + "-1": {U, A}, n + "-2": {A, B}, n + "-3": {B, X}, n + "-4": {X, U}})
-	t.Equal("threat rows after the threatening branch was rolled back", len(t.threats(n)), 0)
-	if in := t.intentRow(n); in != nil && in.Threat {
-		t.Failf("new_intents.threat_detected is still 1 after the only threatening branch was rolled back — intent-list and threat counts keep flagging a clean intent")
-	}
+	t.expectTxns(n, "the threatening fork failed", 4, 1, 2)
+	t.Equal("threat rows kept", len(t.threats(n)), 1)
+	in := t.intentRow(n)
+	t.Check(in != nil && in.Threat, "threat_detected must stay set: the incident happened")
 }
 
 // ── Concurrency ───────────────────────────────────────────────────────────────
@@ -886,9 +887,7 @@ func scParallelIntents(t *T) {
 		if got := len(t.rows(j.nft)); got != 3 {
 			t.Failf("%s: %d hops stored, want 3", j.nft, got)
 		}
-		if len(t.pending(j.nft)) != 0 {
-			t.Failf("%s: still pending after confirmation", j.nft)
-		}
+		t.expectTxns(j.nft, j.nft, 3, 1)
 	}
 }
 

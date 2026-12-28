@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,7 +23,7 @@ type Ix struct {
 type IntentRow struct {
 	Initiator, InitiatorName, Status, Flow, Executor string
 	Threat                                           bool
-	Depth                                            int
+	Depth, ChainStatus                               int
 	IDs                                              []string
 }
 
@@ -31,9 +32,11 @@ type ThreatRow struct {
 	Code                 int
 }
 
-type PendingRow struct {
-	ReqID    string
-	Inserted []string
+// TxnRow is one intent_txns row. Status is 0 processing, 1 successful, 2 failed.
+type TxnRow struct {
+	Branch, Status     int
+	ReqID, TxID, Error string
+	RawBody            []byte
 }
 
 type AgentRow struct {
@@ -41,7 +44,7 @@ type AgentRow struct {
 }
 
 type Counts struct {
-	Intents, Interactions, Threats, Pending, Agents int
+	Intents, Interactions, Threats, Txns, Agents int
 }
 
 func (h *Harness) Interactions(intentID string) ([]Ix, error) {
@@ -74,9 +77,9 @@ func (h *Harness) Intent(intentID string) (*IntentRow, error) {
 	var ids string
 	err := h.db.QueryRow(`
 		SELECT COALESCE(initiator_did,''), COALESCE(initiator_name,''), COALESCE(status,''), threat_detected,
-		       COALESCE(flow_type,''), COALESCE(executor,''), COALESCE(chain_depth,0), COALESCE(interaction_ids,'[]')
+		       COALESCE(flow_type,''), COALESCE(executor,''), COALESCE(chain_depth,0), COALESCE(interaction_ids,'[]'), chain_status
 		FROM new_intents WHERE intent_id = $1`, intentID).
-		Scan(&r.Initiator, &r.InitiatorName, &r.Status, &threat, &r.Flow, &r.Executor, &r.Depth, &ids)
+		Scan(&r.Initiator, &r.InitiatorName, &r.Status, &threat, &r.Flow, &r.Executor, &r.Depth, &ids, &r.ChainStatus)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -107,27 +110,21 @@ func (h *Harness) Threats(intentID string) ([]ThreatRow, error) {
 	return out, rows.Err()
 }
 
-func (h *Harness) Pending(intentID string) ([]PendingRow, error) {
-	rows, err := h.db.Query(`SELECT req_id, payload FROM pending_branches WHERE intent_id = $1 ORDER BY req_id`, intentID)
+// Txns returns the intent's txns in branch order.
+func (h *Harness) Txns(intentID string) ([]TxnRow, error) {
+	rows, err := h.db.Query(`SELECT branch, chain_status, COALESCE(req_id, ''), transaction_id, error, raw_body
+		FROM intent_txns WHERE intent_id = $1 ORDER BY branch`, intentID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []PendingRow
+	var out []TxnRow
 	for rows.Next() {
-		var p PendingRow
-		var payload string
-		if err := rows.Scan(&p.ReqID, &payload); err != nil {
+		var x TxnRow
+		if err := rows.Scan(&x.Branch, &x.Status, &x.ReqID, &x.TxID, &x.Error, &x.RawBody); err != nil {
 			return nil, err
 		}
-		var decoded struct {
-			InsertedIDs []string `json:"insertedIds"`
-		}
-		if err := json.Unmarshal([]byte(payload), &decoded); err != nil {
-			return nil, fmt.Errorf("pending %s payload: %v", p.ReqID, err)
-		}
-		p.Inserted = decoded.InsertedIDs
-		out = append(out, p)
+		out = append(out, x)
 	}
 	return out, rows.Err()
 }
@@ -157,8 +154,8 @@ func (h *Harness) CountAll() (Counts, error) {
 	var c Counts
 	err := h.db.QueryRow(`SELECT
 		(SELECT COUNT(*) FROM new_intents), (SELECT COUNT(*) FROM new_interactions),
-		(SELECT COUNT(*) FROM threats), (SELECT COUNT(*) FROM pending_branches), (SELECT COUNT(*) FROM new_agents)`).
-		Scan(&c.Intents, &c.Interactions, &c.Threats, &c.Pending, &c.Agents)
+		(SELECT COUNT(*) FROM threats), (SELECT COUNT(*) FROM intent_txns), (SELECT COUNT(*) FROM new_agents)`).
+		Scan(&c.Intents, &c.Interactions, &c.Threats, &c.Txns, &c.Agents)
 	return c, err
 }
 
@@ -184,9 +181,9 @@ func (h *Harness) CheckInvariants(intentID string) (fails, warns []string) {
 	if err != nil {
 		return []string{"read threats: " + err.Error()}, nil
 	}
-	pending, err := h.Pending(intentID)
+	txns, err := h.Txns(intentID)
 	if err != nil {
-		return []string{"read pending: " + err.Error()}, nil
+		return []string{"read txns: " + err.Error()}, nil
 	}
 
 	stored := map[string]Ix{}
@@ -256,26 +253,45 @@ func (h *Harness) CheckInvariants(intentID string) (fails, warns []string) {
 		}
 	}
 
-	for _, p := range pending {
-		for _, id := range p.Inserted {
-			if _, ok := stored[id]; !ok {
-				fails = append(fails, fmt.Sprintf("pending txn %s tracks %s, which no longer exists under that id — a /signature failure can't roll it back", p.ReqID, id))
-			}
+	// Every stored branch has its txn, every txn its hops, and the intent's
+	// chain_status sums them up: failed, else processing, else successful.
+	branches := map[int]bool{}
+	for _, r := range rows {
+		if m := hopIDTail.FindStringSubmatch(r.ID); m != nil {
+			b, _ := strconv.Atoi(m[1])
+			branches[b] = true
 		}
+	}
+	want := 1
+	for _, x := range txns {
+		if !branches[x.Branch] {
+			fails = append(fails, fmt.Sprintf("txn %d of the intent has no stored hops", x.Branch))
+		}
+		delete(branches, x.Branch)
+		if x.Status == 2 || (x.Status == 0 && want == 1) {
+			want = x.Status
+		}
+	}
+	if len(branches) > 0 {
+		fails = append(fails, fmt.Sprintf("branches without an intent_txns row: %v", branches))
+	}
+	if intent != nil && intent.ChainStatus != want {
+		fails = append(fails, fmt.Sprintf("new_intents.chain_status=%d but its txns say %d", intent.ChainStatus, want))
 	}
 
 	fails = append(fails, checkHopIDs(intentID, rows)...)
 	return fails, warns
 }
 
-// checkHopIDs validates the "<intent>-N" id scheme. Numbers need not be
-// contiguous: rolling back one txn of an intent leaves a gap.
+var hopIDTail = regexp.MustCompile(`-([1-9][0-9]*)\.([1-9][0-9]*)$`)
+
+// checkHopIDs validates the "<intent>-<branch>.<n>" id scheme (see db.HopID).
 func checkHopIDs(intentID string, rows []Ix) []string {
 	var fails []string
 	for _, r := range rows {
-		rest, ok := strings.CutPrefix(r.ID, intentID+"-")
-		if n, err := strconv.Atoi(rest); !ok || err != nil || n < 1 {
-			fails = append(fails, fmt.Sprintf("interaction id %s isn't %s-N", r.ID, intentID))
+		m := hopIDTail.FindString(r.ID)
+		if m == "" || r.ID != intentID+m {
+			fails = append(fails, fmt.Sprintf("interaction id %s isn't %s-<branch>.<n>", r.ID, intentID))
 		}
 	}
 	return fails

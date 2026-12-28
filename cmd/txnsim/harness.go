@@ -484,7 +484,7 @@ func (h *Harness) Close() {
 // middleware started, so its migrations have created them all. threat_codes
 // (seeded reference data) is left alone.
 func (h *Harness) resetData(ctx context.Context) error {
-	_, err := h.db.ExecContext(ctx, `TRUNCATE new_interactions, new_intents, threats, pending_branches,
+	_, err := h.db.ExecContext(ctx, `TRUNCATE new_interactions, new_intents, threats, intent_txns,
 		new_agents, new_tools, user_dids, sessions, new_org_users, new_requests, new_admins, apps
 		RESTART IDENTITY CASCADE`)
 	if err != nil {
