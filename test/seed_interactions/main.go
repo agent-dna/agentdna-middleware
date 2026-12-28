@@ -411,10 +411,10 @@ func (s *seeder) threat() string {
 	return id
 }
 
-// rollback: three txns, then branch 2 is rolled back (its /signature failed),
-// then a fourth txn arrives. It must get branch 4, not reuse 2.
-func (s *seeder) rollback() string {
-	id := intentPrefix + "Rollback"
+// failed: three txns, of which branch 2 failed on chain, then a fourth. All
+// four keep their hops; the intent shows as failed.
+func (s *seeder) failed() string {
+	id := intentPrefix + "Failed"
 	u := s.user
 	root := step(id, "u", u, "Summarise the incident channel", s.at(2*time.Second))
 	p := step(id, "planner", planner, "Summarise #incident-42", s.at(2*time.Second))
@@ -423,12 +423,23 @@ func (s *seeder) rollback() string {
 	}
 
 	s.txn(id, chain(root, p, leaf("researcher", researcher, "Timeline of 14 messages")))
-	failed := s.txn(id, chain(root, p, leaf("writer", writer, "Draft postmortem")))
+	s.txn(id, chain(root, p, leaf("writer", writer, "Draft postmortem")))
 	s.txn(id, chain(root, p, leaf("coordinator", coordinator, "Ping owners for action items")))
-	if _, _, err := s.d.RollbackBranch(id, failed); err != nil {
-		log.Fatalf("rollback %s: %v", id, err)
-	}
 	s.txn(id, chain(root, p, leaf("writer-2", writer, "Draft postmortem, retry")))
+	if err := s.d.WithIntentLock(id, func(tx *db.IntentTx) error {
+		for branch := 1; branch <= 4; branch++ {
+			status := db.ChainSuccessful
+			if branch == 2 {
+				status = db.ChainFailed
+			}
+			if _, err := tx.StoreTxn(id, branch, status, nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		log.Fatalf("txn statuses of %s: %v", id, err)
+	}
 	return id
 }
 
@@ -501,7 +512,7 @@ func (s *seeder) clean() {
 		{`DELETE FROM resource_accesses WHERE intent_id LIKE $1`, []any{like}},
 		{`DELETE FROM resource_bases WHERE host LIKE $1`, []any{"%" + seedHost}},
 		{`DELETE FROM threats WHERE intent_id LIKE $1`, []any{like}},
-		{`DELETE FROM pending_branches WHERE intent_id LIKE $1`, []any{like}},
+		{`DELETE FROM intent_txns WHERE intent_id LIKE $1`, []any{like}},
 		{`DELETE FROM new_interactions WHERE intent_id LIKE $1`, []any{like}},
 		{`DELETE FROM new_intents WHERE intent_id LIKE $1`, []any{like}},
 		{`DELETE FROM new_agents WHERE did LIKE $1`, []any{didPrefix + "%"}},
@@ -595,7 +606,7 @@ func main() {
 	s.registerAgents()
 
 	log.Printf("seeding org %s as %s (%s)", orgID, name, did.String)
-	for _, sc := range []func() string{s.linear, s.fork, s.growth, s.threat, s.rollback, s.wide, s.legacy} {
+	for _, sc := range []func() string{s.linear, s.fork, s.growth, s.threat, s.failed, s.wide, s.legacy} {
 		id := sc()
 		s.at(time.Minute)
 		var rows, distinct int

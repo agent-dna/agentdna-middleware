@@ -54,28 +54,26 @@ type provenanceCtxKey string
 
 const (
 	// ctxIntentIDKey carries the *branchWriteResult produced while handling a
-	// /tx intent workflow so the /tx response hook knows exactly which rows
-	// this call just inserted, for a possible rollback or for tracking under
-	// the /tx response's result.id.
+	// /tx intent workflow so the /tx response hook knows which stored txn the
+	// response belongs to.
 	ctxIntentIDKey provenanceCtxKey = "provenance_intent_id"
 	// ctxSignatureIDKey carries the id from a /signature request body so the
-	// /signature response hook knows which pending branch to resolve.
+	// /signature response hook knows which txn to resolve.
 	ctxSignatureIDKey provenanceCtxKey = "provenance_signature_id"
 )
 
 // branchWriteResult is what handleIntentWorkflow produces for one txn: the
-// intent (nftId) it belongs to, and exactly which interaction rows this call
-// inserted — the information needed to either track the txn
-// under its eventual /tx response id (for a possible /signature rollback) or
-// roll it back immediately if /tx itself reports failure.
+// intent (nftId) it belongs to, its intent_txns row, whose chain status the
+// node's responses update, and which interaction rows this call inserted.
 type branchWriteResult struct {
 	IntentID    string
+	TxnID       int64    // intent_txns.id
 	InsertedIDs []string // this txn's branch: <intentID>-<branch>.1, .2, ...
 	Signatures  []string // the inserted hops' signatures (unsigned hops left out)
 }
 
 // isEmpty reports whether this call inserted nothing at all (a txn with no
-// interactions), so there's nothing to roll back or track.
+// interactions), so there's no txn to track.
 func (b *branchWriteResult) isEmpty() bool {
 	return b == nil || len(b.InsertedIDs) == 0
 }
@@ -499,24 +497,26 @@ func (h *Handler) ProxyHandler(c *gin.Context) {
 						})
 						return
 					}
-					// Stash what this call wrote so the /tx response hook can either
-					// roll it back (status=false) or track it under the response's
-					// result.id for a possible /signature-time rollback. Harmless on
-					// non-/tx paths — only captureTxResponse (path-gated) reads it.
-					branch, wfErr := h.handleIntentWorkflow(nftInfo, data)
-					if wfErr == nil && branch != nil {
-						log.Printf("[provenance] tx: captured intent_id=%s inserted=%d, stashing in context",
-							branch.IntentID, len(branch.InsertedIDs))
-						r = r.WithContext(context.WithValue(r.Context(), ctxIntentIDKey, branch))
-					} else {
-						log.Printf("[provenance] tx: FAILED to capture intent workflow wfErr=%v", wfErr)
+					// Stored before it is sent, as processing. A txn that could not
+					// be stored is not sent: it would be on chain with no record here.
+					branch, err := h.handleIntentWorkflow(nftInfo, data, db.ChainProcessing, bodyBytes)
+					if err != nil {
+						log.Printf("[NFT] rejected intent_workflow nft_id=%s: not stored: %v", nftInfo.NFTId, err)
+						c.AbortWithStatusJSON(http.StatusServiceUnavailable, Response{Status: false, Code: ErrCodeStoreFailed, Message: "could not store the transaction, try again"})
+						return
 					}
+					// Stash the stored txn so the /tx response hook can update its
+					// chain status. Harmless on non-/tx paths — only the path-gated
+					// hooks read it.
+					log.Printf("[provenance] tx: captured intent_id=%s txn=%d inserted=%d, stashing in context",
+						branch.IntentID, branch.TxnID, len(branch.InsertedIDs))
+					r = r.WithContext(context.WithValue(r.Context(), ctxIntentIDKey, branch))
 				}
 			}
 		}
 
 		// /rubix/v1/signature carries the /tx provenance id in its request body; stash
-		// it so the response hook knows which provenance rows to update.
+		// it so the response hook knows which txn to update.
 		if r.URL.Path == rubixSignaturePath {
 			var sigReq signatureRequest
 			if jsonErr := json.Unmarshal(bodyBytes, &sigReq); jsonErr == nil && sigReq.ID != "" {
@@ -558,81 +558,97 @@ func readAndRestoreBody(resp *http.Response) ([]byte, error) {
 	return body, nil
 }
 
-// captureTxResponse handles POST /rubix/v1/tx: on success it records what this
-// call wrote under the response's result.id, so a later /signature failure can
-// find and roll it back; on failure (status=false) it rolls those rows back
-// immediately, since there will be no /signature call to do it later.
+// captureTxResponse handles POST /rubix/v1/tx: on success it records the
+// response's result.id on the stored txn, so /signature can resolve it; on
+// failure it marks the txn failed, since there will be no /signature call.
 func (h *Handler) captureTxResponse(resp *http.Response) {
 	branch, _ := resp.Request.Context().Value(ctxIntentIDKey).(*branchWriteResult)
 	if branch == nil {
 		log.Printf("[provenance] tx: no branch result in context, skipping (not an intent-workflow tx we're tracking)")
 		return
 	}
-	intentID := branch.IntentID
 
 	// Only status=true with a result.id can ever be signed. Anything else —
 	// status=false, an HTTP error, a body that isn't JSON (e.g. an HTML error
-	// page), no result.id — means this txn will never be confirmed, so what it
-	// wrote is rolled back now instead of lingering as a finished workflow.
+	// page), no result.id — means this txn will never be confirmed.
 	body, err := readAndRestoreBody(resp)
 	if err != nil {
-		h.rollbackTxBranch(branch, fmt.Sprintf("read body failed: %v", err))
+		h.failTx(branch, fmt.Sprintf("/tx: read body failed: %v", err))
 		return
 	}
 	var txResp txResponse
 	if err := json.Unmarshal(body, &txResp); err != nil {
-		h.rollbackTxBranch(branch, fmt.Sprintf("HTTP %d, body is not JSON: %v", resp.StatusCode, err))
+		h.failTx(branch, fmt.Sprintf("/tx: HTTP %d, body is not JSON: %v", resp.StatusCode, err))
 		return
 	}
 	if !txResp.Status {
-		h.rollbackTxBranch(branch, fmt.Sprintf("HTTP %d, status=false: %s", resp.StatusCode, txResp.Message))
+		h.failTx(branch, fmt.Sprintf("/tx: HTTP %d, status=false: %s", resp.StatusCode, txResp.Message))
 		return
 	}
 	if txResp.Result.ID == "" {
-		h.rollbackTxBranch(branch, fmt.Sprintf("HTTP %d, status=true but no result.id", resp.StatusCode))
+		h.failTx(branch, fmt.Sprintf("/tx: HTTP %d, status=true but no result.id", resp.StatusCode))
 		return
 	}
 	if branch.isEmpty() {
-		log.Printf("[provenance] tx: intent_id=%s stored no interactions, not tracking req_id=%s", intentID, txResp.Result.ID)
+		log.Printf("[provenance] tx: intent_id=%s stored no interactions, not tracking req_id=%s", branch.IntentID, txResp.Result.ID)
 		return
 	}
-	if err := h.db.InsertPendingBranch(txResp.Result.ID, intentID, branch.InsertedIDs); err != nil {
-		log.Printf("[provenance] tx: track pending branch failed intent_id=%s req_id=%s: %v", intentID, txResp.Result.ID, err)
+	if err := retryDB(func() error { return h.db.SetTxnReqID(branch.TxnID, txResp.Result.ID) }); err != nil {
+		log.Printf("[provenance] tx: intent_id=%s txn=%d is left processing, its req_id=%s could not be saved: %v", branch.IntentID, branch.TxnID, txResp.Result.ID, err)
 		return
 	}
-	log.Printf("[provenance] tx: pending branch tracked ok intent_id=%s req_id=%s", intentID, txResp.Result.ID)
+	log.Printf("[provenance] tx: accepted intent_id=%s txn=%d req_id=%s", branch.IntentID, branch.TxnID, txResp.Result.ID)
 }
 
-// rollbackTxBranch removes what an intent txn wrote when its /tx call failed.
-func (h *Handler) rollbackTxBranch(branch *branchWriteResult, reason string) {
+// retryDB runs a status update up to three times. Nothing calls it again
+// later, so one transient DB error would leave the txn processing forever.
+func retryDB(update func() error) error {
+	var err error
+	for _, wait := range []time.Duration{0, 50 * time.Millisecond, 250 * time.Millisecond} {
+		time.Sleep(wait)
+		if err = update(); err == nil {
+			return nil
+		}
+	}
+	return err
+}
+
+// failTx marks an intent txn failed because its /tx call did. Everything it
+// stored is kept.
+func (h *Handler) failTx(branch *branchWriteResult, reason string) {
 	if branch.isEmpty() {
-		log.Printf("[provenance] tx: failed (%s) intent_id=%s but it stored no interactions — nothing to roll back", reason, branch.IntentID)
+		log.Printf("[provenance] tx: failed (%s) intent_id=%s, which stored no interactions", reason, branch.IntentID)
 		return
 	}
-	interactionsDeleted, intentsDeleted, err := h.db.RollbackBranch(branch.IntentID, branch.InsertedIDs)
-	if err != nil {
-		log.Printf("[provenance] tx: failed (%s), rollback failed intent_id=%s: %v", reason, branch.IntentID, err)
+	if err := retryDB(func() error { return h.db.FailTxn(branch.TxnID, reason) }); err != nil {
+		log.Printf("[provenance] tx: failed (%s) but intent_id=%s txn=%d could not be marked failed: %v", reason, branch.IntentID, branch.TxnID, err)
 		return
 	}
-	log.Printf("[provenance] tx: failed (%s), rolled back intent_id=%s interactions_deleted=%d intents_deleted=%d",
-		reason, branch.IntentID, interactionsDeleted, intentsDeleted)
+	log.Printf("[provenance] tx: marked failed intent_id=%s txn=%d: %s", branch.IntentID, branch.TxnID, reason)
 }
 
 // proxyError answers a request the Rubix node never responded to (connection
-// refused or dropped). An intent txn's rows are rolled back first: with no
-// result.id it can never be signed.
+// refused or dropped). An intent txn's /tx is marked failed: with no result.id
+// it can never be signed. A /signature may still have reached the chain, so
+// its txn stays processing.
 func (h *Handler) proxyError(w http.ResponseWriter, r *http.Request, err error) {
 	log.Printf("[proxy] %s %s: node error: %v", r.Method, r.URL.Path, err)
-	if branch, _ := r.Context().Value(ctxIntentIDKey).(*branchWriteResult); branch != nil && r.URL.Path == rubixTxPath {
-		h.rollbackTxBranch(branch, fmt.Sprintf("node unreachable: %v", err))
+	switch r.URL.Path {
+	case rubixTxPath:
+		if branch, _ := r.Context().Value(ctxIntentIDKey).(*branchWriteResult); branch != nil {
+			h.failTx(branch, fmt.Sprintf("/tx: node unreachable: %v", err))
+		}
+	case rubixSignaturePath:
+		if reqID, _ := r.Context().Value(ctxSignatureIDKey).(string); reqID != "" {
+			h.noteSignatureError(reqID, fmt.Sprintf("/signature: node unreachable: %v", err))
+		}
 	}
 	w.WriteHeader(http.StatusBadGateway)
 }
 
-// captureSignatureResponse handles POST /rubix/v1/signature: success just
-// stops tracking the txn (the rows were already correct from insert time —
-// intent_id is the nftId, not this txn's transactionID, so there's nothing to
-// rewrite); failure rolls back whatever this txn wrote.
+// captureSignatureResponse handles POST /rubix/v1/signature, which settles the
+// txn's chain status: successful with its on-chain transaction id, or failed
+// with the reason. A response that can't be read settles nothing.
 func (h *Handler) captureSignatureResponse(resp *http.Response) {
 	reqID, _ := resp.Request.Context().Value(ctxSignatureIDKey).(string)
 	if reqID == "" {
@@ -643,76 +659,54 @@ func (h *Handler) captureSignatureResponse(resp *http.Response) {
 
 	body, err := readAndRestoreBody(resp)
 	if err != nil {
-		log.Printf("[provenance] signature: read body failed id=%s: %v", reqID, err)
+		h.noteSignatureError(reqID, fmt.Sprintf("/signature: read body failed: %v", err))
 		return
 	}
-
 	var sigResp signatureResponse
 	if err := json.Unmarshal(body, &sigResp); err != nil {
-		log.Printf("[provenance] signature: parse failed id=%s: %v", reqID, err)
-		return
-	}
-	if !sigResp.Status {
-		log.Printf("[provenance] signature: status=false id=%s, rolling back", reqID)
-		h.rollbackFailedProvenance(reqID, "status=false")
-		return
-	}
-	if len(sigResp.Result.MintedNFTChildren) == 0 {
-		log.Printf("[provenance] signature: no mintedNFTChildren req_id=%s, rolling back", reqID)
-		h.rollbackFailedProvenance(reqID, "no mintedNFTChildren")
+		h.noteSignatureError(reqID, fmt.Sprintf("/signature: HTTP %d, body is not JSON: %v", resp.StatusCode, err))
 		return
 	}
 
-	childNFTId := sigResp.Result.MintedNFTChildren[0].ChildNFTId
-	transactionID := sigResp.Result.TransactionID
-
-	if childNFTId == "" {
-		log.Printf("[provenance] signature: empty childNFTId req_id=%s, rolling back", reqID)
-		h.rollbackFailedProvenance(reqID, "empty childNFTId")
-		return
-	}
-	if transactionID == "" {
-		log.Printf("[provenance] signature: empty transactionID req_id=%s, rolling back", reqID)
-		h.rollbackFailedProvenance(reqID, "empty transactionID")
-		return
+	reason := ""
+	switch {
+	case !sigResp.Status:
+		reason = "status=false: " + sigResp.Message
+	case len(sigResp.Result.MintedNFTChildren) == 0:
+		reason = "no mintedNFTChildren"
+	case sigResp.Result.MintedNFTChildren[0].ChildNFTId == "":
+		reason = "empty childNFTId"
+	case sigResp.Result.TransactionID == "":
+		reason = "empty transactionID"
 	}
 
-	// Confirmed: stop tracking the txn. A pending row left behind would later
-	// be handed hops by other txns' rollbacks and never be resolved, so a
-	// transient DB error gets a couple of retries.
-	var err2 error
-	for attempt, wait := range []time.Duration{0, 50 * time.Millisecond, 250 * time.Millisecond} {
-		time.Sleep(wait)
-		if err2 = h.db.DeletePendingBranch(reqID); err2 == nil {
-			break
+	var found bool
+	err = retryDB(func() (err error) {
+		if reason != "" {
+			found, err = h.db.FailTxnByReqID(reqID, fmt.Sprintf("/signature: HTTP %d, %s", resp.StatusCode, reason))
+		} else {
+			found, err = h.db.ConfirmTxn(reqID, sigResp.Result.TransactionID)
 		}
-		log.Printf("[provenance] signature: clearing pending branch failed req_id=%s attempt=%d: %v", reqID, attempt+1, err2)
+		return err
+	})
+	switch {
+	case err != nil:
+		log.Printf("[provenance] signature: req_id=%s transactionID=%s failure=%q could not be recorded, txn left as it was: %v", reqID, sigResp.Result.TransactionID, reason, err)
+	case !found:
+		log.Printf("[provenance] signature: req_id=%s matches no stored txn (not an intent workflow?)", reqID)
+	case reason != "":
+		log.Printf("[provenance] signature: marked failed req_id=%s: %s", reqID, reason)
+	default:
+		log.Printf("[provenance] signature: confirmed ok req_id=%s transactionID=%s", reqID, sigResp.Result.TransactionID)
 	}
-	if err2 != nil {
-		log.Printf("[provenance] signature: confirmed req_id=%s transactionID=%s but its pending_branches row could not be cleared and is left stale: %v", reqID, transactionID, err2)
-		return
-	}
-	log.Printf("[provenance] signature: confirmed ok req_id=%s transactionID=%s childNFTId=%s", reqID, transactionID, childNFTId)
 }
 
-// rollbackFailedProvenance rolls back exactly the rows tracked under reqID —
-// called wherever /rubix/v1/signature makes it clear this txn will never be
-// confirmed, so nothing lingers looking like a normal, successful branch.
-func (h *Handler) rollbackFailedProvenance(reqID, reason string) {
-	interactionsDeleted, intentsDeleted, found, err := h.db.RollbackPendingBranch(reqID)
-	if err != nil {
-		log.Printf("[provenance] signature: rollback failed req_id=%s reason=%q: %v", reqID, reason, err)
-		return
+// noteSignatureError records why a txn's /signature outcome is unknown.
+func (h *Handler) noteSignatureError(reqID, reason string) {
+	log.Printf("[provenance] signature: outcome unknown req_id=%s, txn stays processing: %s", reqID, reason)
+	if err := retryDB(func() error { return h.db.NoteTxnError(reqID, reason) }); err != nil {
+		log.Printf("[provenance] signature: error not saved req_id=%s: %v", reqID, err)
 	}
-	if !found {
-		// Nothing was ever tracked under this reqID — either the /tx hook never
-		// ran for it, or this rollback fired twice (DeletePendingBranch/
-		// RollbackPendingBranch already removed the row the first time).
-		log.Printf("[provenance] signature: WARNING rollback req_id=%s matched no pending branch — nothing was tracked under this req_id", reqID)
-		return
-	}
-	log.Printf("[provenance] signature: rollback complete req_id=%s reason=%q interactions_deleted=%d intents_deleted=%d",
-		reqID, reason, interactionsDeleted, intentsDeleted)
 }
 
 func (h *Handler) handleAgentNFT(nftInfo NFTInfo) error {
@@ -738,12 +732,12 @@ func (h *Handler) handleAgentNFT(nftInfo NFTInfo) error {
 }
 
 // handleIntentWorkflow stores the intent-workflow interactions and returns
-// what this call wrote (intent id plus inserted interaction ids) so
-// the caller can correlate the /tx response for provenance and roll back
-// precisely this call's contribution if the txn ultimately fails.
+// what this call wrote, so the caller can record what the node answers on the
+// txn's intent_txns row. That row starts with the given chain status and keeps
+// rawBody, the /tx request as received (nil when there was none).
 // data must already have passed validateIntentWorkflow (non-empty id, every
 // envelope signed).
-func (h *Handler) handleIntentWorkflow(nftInfo NFTInfo, data *intentWorkflowData) (*branchWriteResult, error) {
+func (h *Handler) handleIntentWorkflow(nftInfo NFTInfo, data *intentWorkflowData, status db.ChainStatus, rawBody []byte) (*branchWriteResult, error) {
 	// intent_id is the workflow's nft/content id (data.id) — the same value
 	// across every txn belonging to this logical intent.
 	intentID := data.Id
@@ -976,6 +970,9 @@ func (h *Handler) handleIntentWorkflow(nftInfo NFTInfo, data *intentWorkflowData
 			if err := tx.MergeIntentBranch(intentID, len(allEnvelopes), threatDetected, allInteractionIDs); err != nil {
 				return fmt.Errorf("intent merge: %v", err)
 			}
+		}
+		if branch.TxnID, err = tx.StoreTxn(intentID, branchNo, status, rawBody); err != nil {
+			return fmt.Errorf("StoreTxn: %v", err)
 		}
 		return nil
 	})
@@ -1679,11 +1676,12 @@ func (h *Handler) IntentList(c *gin.Context) {
 	}
 	offset := (page - 1) * pageSize
 
-	// filter=threats: intents with at least one incident; filter=safe: none.
+	// filter=threats: intents with at least one incident; filter=safe: none;
+	// filter=failed: at least one txn failed on chain.
 	// Applied before paging, so total and totalPages count the filtered set.
 	filter, ok := db.ParseIntentFilter(c.Query("filter"))
 	if !ok {
-		c.JSON(http.StatusBadRequest, Response{Status: false, Message: "filter must be threats, safe or all"})
+		c.JSON(http.StatusBadRequest, Response{Status: false, Message: "filter must be threats, safe, failed or all"})
 		return
 	}
 
@@ -1743,6 +1741,7 @@ func (h *Handler) IntentList(c *gin.Context) {
 				"threats":   counts.WithIncidents,
 				"safe":      counts.All - counts.WithIncidents,
 				"incidents": counts.Incidents,
+				"failed":    counts.Failed,
 			},
 		},
 	})
@@ -2108,6 +2107,7 @@ func (h *Handler) buildIntentList(intents []*db.IntentRecord) []gin.H {
 			"initiatorName":      i.InitiatorName,
 			"startedAt":          i.StartedAt,
 			"status":             i.Status,
+			"chainStatus":        i.ChainStatus,
 			"reviewStatus":       i.ReviewStatus,
 			"threatDetected":     i.ThreatDetected,
 			"flowType":           i.FlowType,
@@ -2582,6 +2582,24 @@ func (h *Handler) IntentInfo(c *gin.Context) {
 		return
 	}
 
+	// What happened to each of the intent's txns on chain.
+	intentTxns, err := h.db.GetIntentTxns(intentID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to fetch intent txns: %v", err)})
+		return
+	}
+	chainTxns := make([]gin.H, 0, len(intentTxns))
+	for _, t := range intentTxns {
+		chainTxns = append(chainTxns, gin.H{
+			"branch":        t.Branch,
+			"chainStatus":   t.ChainStatus,
+			"transactionID": t.TransactionID,
+			"error":         t.Error,
+			"createdAt":     t.CreatedAt,
+			"updatedAt":     t.UpdatedAt,
+		})
+	}
+
 	// How each request authenticated, and what the run shows as a whole.
 	// Derived on every read from the stored evidence, never cached as a verdict.
 	hopEvidence, continuity := h.authEvidenceForIntent(intentID, interactions)
@@ -2649,6 +2667,8 @@ func (h *Handler) IntentInfo(c *gin.Context) {
 		"initiatorName":      intent.InitiatorName,
 		"startedAt":          intent.StartedAt,
 		"status":             intent.Status,
+		"chainStatus":        intent.ChainStatus,
+		"txns":               chainTxns,
 		"reviewStatus":       intent.ReviewStatus,
 		"threatDetected":     threatDetected,
 		"warnings":           h.intentWarnings([]string{intent.IntentID})[intent.IntentID],

@@ -117,6 +117,7 @@ type IntentRecord struct {
 	StartedAt          time.Time
 	EndedAt            *time.Time
 	Status             string
+	ChainStatus        ChainStatus
 	ReviewStatus       string
 	ThreatDetected     bool
 	FlowType           string
@@ -412,19 +413,6 @@ func New(dsn string) *DB {
 			ORDER BY i.intent_id, i.time ASC
 		) sub
 		WHERE ni.intent_id = sub.intent_id AND COALESCE(ni.initiator_name, '') = '';
-		-- pending_branches: short-lived bridge between the two separate HTTP
-		-- calls of one on-chain txn (/rubix/v1/tx then /rubix/v1/signature).
-		-- Since intent_id is now the nftId shared across every txn for
-		-- that intent, we can no longer use intent_id to find "the rows this
-		-- particular txn call just inserted" once /signature responds — this
-		-- table is that lookup, keyed by the /tx response's result.id, and is
-		-- deleted (either way) as soon as /signature resolves.
-		CREATE TABLE IF NOT EXISTS pending_branches (
-			req_id     TEXT PRIMARY KEY,
-			intent_id  TEXT NOT NULL,
-			payload    TEXT NOT NULL,
-			created_at TIMESTAMPTZ DEFAULT NOW()
-		);
 		-- How each request authenticated, as seen at one observation point.
 		-- No credential value is ever stored here, only keyed fingerprints.
 		--
@@ -456,6 +444,10 @@ func New(dsn string) *DB {
 	`)
 	if err != nil {
 		log.Fatal(err)
+	}
+
+	if err := createIntentTxns(conn); err != nil {
+		log.Fatalf("[db] %v", err)
 	}
 
 	// Runtime migrations for existing databases.

@@ -52,8 +52,8 @@ func ParseHopID(intentID, id string) (branch, n int, ok bool) {
 
 // NextBranch is the branch number for a new txn of intentID: one more than
 // the highest branch stored. That is the number of txns stored so far, unless
-// one was rolled back, in which case a count would hand out a number still in
-// use.
+// one was deleted (failed txns were, before intent_txns), in which case a
+// count would hand out a number still in use.
 func NextBranch(intentID string, ids []string) int {
 	last := 0
 	for _, id := range ids {

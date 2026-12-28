@@ -11,7 +11,7 @@ func TestParseIntentFilter(t *testing.T) {
 	for raw, want := range map[string]IntentFilter{
 		"": IntentFilterAll, "all": IntentFilterAll, " ALL ": IntentFilterAll,
 		"threats": IntentFilterThreats, "Threats": IntentFilterThreats,
-		"safe": IntentFilterSafe,
+		"safe": IntentFilterSafe, "failed": IntentFilterFailed,
 	} {
 		if got, ok := ParseIntentFilter(raw); !ok || got != want {
 			t.Errorf("ParseIntentFilter(%q) = %q, %v; want %q, true", raw, got, ok, want)

@@ -15,7 +15,7 @@
 // Each txn becomes a new branch, so storing the same file twice would store
 // every txn twice. An intent already in the database is refused unless
 // -replace is given. -replace and -remove delete the intent's interactions,
-// intent row, threats, resource accesses and pending rows; auth evidence is
+// intent row, threats, resource accesses and txn rows; auth evidence is
 // keyed by request, not intent, and is kept.
 //
 // It refuses any database not on localhost.
@@ -160,7 +160,7 @@ func removeIntent(conn *sql.DB, id string) {
 	for _, q := range []string{
 		`DELETE FROM resource_accesses WHERE intent_id = $1`,
 		`DELETE FROM threats WHERE intent_id = $1`,
-		`DELETE FROM pending_branches WHERE intent_id = $1`,
+		`DELETE FROM intent_txns WHERE intent_id = $1`,
 		`DELETE FROM new_interactions WHERE intent_id = $1`,
 		`DELETE FROM new_intents WHERE intent_id = $1`,
 	} {

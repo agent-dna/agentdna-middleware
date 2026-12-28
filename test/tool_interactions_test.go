@@ -139,14 +139,4 @@ func TestToolsFromEvidence(t *testing.T) {
 	if r, err := d.GetTool("Gateway v2", org); err != nil || r.KeyHash != key {
 		t.Errorf("by name: %+v, %v", r, err)
 	}
-
-	// Rolling back a txn takes its requests out of the totals.
-	exec(`INSERT INTO new_intents (intent_id, initiator_did, organization_id, interaction_ids, started_at) VALUES
-		('tetest-i2', 'tetest-user', $1, '["tetest-i2-1.1","tetest-i2-1.2","tetest-i2-1.3"]', NOW())`, org)
-	if _, _, err := d.RollbackBranch("tetest-i2", []string{"tetest-i2-1.1", "tetest-i2-1.2", "tetest-i2-1.3"}); err != nil {
-		t.Fatal(err)
-	}
-	if r := tool(); r.TotalInteractions != 1 || len(r.Incidents) != 0 || !reflect.DeepEqual(r.Intents, []string{"tetest-i1"}) {
-		t.Errorf("after rollback: %+v", r)
-	}
 }

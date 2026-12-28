@@ -3,6 +3,8 @@ package handler
 import (
 	"fmt"
 	"log"
+
+	"agentdna-ratelimit-auth/db"
 )
 
 // IngestIntentTxn stores one intent_workflow txn the way /rubix/v1/tx does,
@@ -11,8 +13,7 @@ import (
 //
 // It runs the proxy's checks in the same order (parse, validate, every actor
 // registered) and then handleIntentWorkflow, so the txn becomes the intent's
-// next branch. The txn is treated as confirmed: no pending row is kept for a
-// /signature rollback.
+// next branch. The txn is stored as successful.
 //
 // Each call adds a branch. Calling it twice with the same txn stores it twice.
 func (h *Handler) IngestIntentTxn(nft NFTInfo) (intentID string, ids []string, err error) {
@@ -30,7 +31,7 @@ func (h *Handler) IngestIntentTxn(nft NFTInfo) (intentID string, ids []string, e
 	if len(unknown) > 0 {
 		return data.Id, nil, fmt.Errorf("actors not registered as a user, agent or admin service: %v", unknown)
 	}
-	branch, err := h.handleIntentWorkflow(nft, data)
+	branch, err := h.handleIntentWorkflow(nft, data, db.ChainSuccessful, nil)
 	if err != nil {
 		return data.Id, nil, err
 	}

@@ -84,6 +84,9 @@ const (
 	ErrCodeUnregisteredActor = "UNREGISTERED_ACTOR"
 	// ErrCodeActorCheckFailed: the registry lookup itself failed; retryable.
 	ErrCodeActorCheckFailed = "ACTOR_CHECK_FAILED"
+	// ErrCodeStoreFailed: the txn could not be stored, so it was not sent to
+	// the node; retryable.
+	ErrCodeStoreFailed = "STORE_FAILED"
 )
 
 // intentActorDIDs returns every actor a txn's interactions will name: each

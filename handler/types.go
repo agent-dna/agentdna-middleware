@@ -67,8 +67,9 @@ type signatureRequest struct {
 // signatureResponse is the response body of POST /rubix/v1/signature. We extract the
 // transactionID and the first mintedNFTChildren[].childNFTId.
 type signatureResponse struct {
-	Status bool `json:"status"`
-	Result struct {
+	Status  bool   `json:"status"`
+	Message string `json:"message"`
+	Result  struct {
 		MintedNFTChildren []struct {
 			ChildNFTId string `json:"childNFTId"`
 		} `json:"mintedNFTChildren"`

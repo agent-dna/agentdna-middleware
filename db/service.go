@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"strings"
 	"time"
 
@@ -521,8 +520,9 @@ func (d *DB) CountIntentsByUser(ctx context.Context, userDID, orgID string) (int
 	return total, err
 }
 
-// IntentFilter narrows an intent listing by incidents. It is applied in SQL
-// before LIMIT/OFFSET, so paging and totals cover the filtered set. An
+// IntentFilter narrows an intent listing by incidents or chain status. It is
+// applied in SQL before LIMIT/OFFSET, so paging and totals cover the filtered
+// set. An
 // incident is an interaction with threat = 1: the same rows an intent's
 // threatCount counts, so the filter and the listed counts always agree.
 type IntentFilter string
@@ -531,6 +531,7 @@ const (
 	IntentFilterAll     IntentFilter = ""        // every intent
 	IntentFilterThreats IntentFilter = "threats" // at least one incident
 	IntentFilterSafe    IntentFilter = "safe"    // no incidents
+	IntentFilterFailed  IntentFilter = "failed"  // at least one txn failed on chain
 )
 
 // ParseIntentFilter reads the ?filter= query value. "" and "all" mean no
@@ -543,6 +544,8 @@ func ParseIntentFilter(raw string) (f IntentFilter, ok bool) {
 		return IntentFilterThreats, true
 	case "safe":
 		return IntentFilterSafe, true
+	case "failed":
+		return IntentFilterFailed, true
 	}
 	return IntentFilterAll, false
 }
@@ -556,6 +559,8 @@ func (f IntentFilter) sql() string {
 		return ` AND ` + hasIncident
 	case IntentFilterSafe:
 		return ` AND NOT ` + hasIncident
+	case IntentFilterFailed:
+		return ` AND ni.chain_status = 2`
 	}
 	return ""
 }
@@ -566,6 +571,7 @@ type IntentCounts struct {
 	All           int // intents
 	WithIncidents int // intents with at least one incident
 	Incidents     int // incidents (interactions with threat = 1) across all of them
+	Failed        int // intents with at least one txn that failed on chain
 }
 
 // Total is how many intents filter f leaves, i.e. the listing's total.
@@ -575,6 +581,8 @@ func (c IntentCounts) Total(f IntentFilter) int {
 		return c.WithIncidents
 	case IntentFilterSafe:
 		return c.All - c.WithIncidents
+	case IntentFilterFailed:
+		return c.Failed
 	}
 	return c.All
 }
@@ -584,7 +592,8 @@ func (c IntentCounts) Total(f IntentFilter) int {
 const intentCountsSelect = `
 	SELECT COUNT(*),
 	       COUNT(*) FILTER (WHERE COALESCE(t.n, 0) > 0),
-	       COALESCE(SUM(t.n), 0)
+	       COALESCE(SUM(t.n), 0),
+	       COUNT(*) FILTER (WHERE ni.chain_status = 2)
 	FROM new_intents ni
 	LEFT JOIN (SELECT intent_id, COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) AS n FROM new_interactions
 	           WHERE threat = 1 GROUP BY intent_id) t ON t.intent_id = ni.intent_id
@@ -594,7 +603,7 @@ const intentCountsSelect = `
 func (d *DB) IntentCountsByOrg(ctx context.Context, orgID string) (IntentCounts, error) {
 	var c IntentCounts
 	err := d.conn.QueryRowContext(ctx, intentCountsSelect+`WHERE ni.organization_id = $1`, orgID).
-		Scan(&c.All, &c.WithIncidents, &c.Incidents)
+		Scan(&c.All, &c.WithIncidents, &c.Incidents, &c.Failed)
 	return c, err
 }
 
@@ -605,7 +614,7 @@ func (d *DB) IntentCountsByUser(ctx context.Context, userDID, orgID string) (Int
 	err := d.conn.QueryRowContext(ctx, userScopeIntentsCTE+intentCountsSelect+
 		`WHERE ni.intent_id IN (SELECT intent_id FROM user_intents)`,
 		userDID, orgID,
-	).Scan(&c.All, &c.WithIncidents, &c.Incidents)
+	).Scan(&c.All, &c.WithIncidents, &c.Incidents, &c.Failed)
 	return c, err
 }
 
@@ -614,7 +623,7 @@ func (d *DB) GetIntentsByUser(ctx context.Context, userDID, orgID string, filter
 		SELECT ni.intent_id, ni.initiator_did,
 		       COALESCE(NULLIF(u.name, ''), NULLIF(ag_init.name, ''), NULLIF(ni.initiator_name, ''), ''),
 		       COALESCE(ni.organization_id, ''),
-		       ni.started_at, ni.ended_at, ni.status, COALESCE(ni.review_status, 'Unreviewed'), ni.threat_detected,
+		       ni.started_at, ni.ended_at, ni.status, ni.chain_status, COALESCE(ni.review_status, 'Unreviewed'), ni.threat_detected,
 		       COALESCE(ni.flow_type, ''), COALESCE(ni.executor, 'user'), COALESCE(ni.chain_depth, 0),
 		       COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) AS interactions_count,
 		       COUNT(DISTINCT CASE WHEN a.did IS NOT NULL THEN i.interacted_to_did END) AS agents_count,
@@ -649,7 +658,7 @@ func (d *DB) GetIntentsByUser(ctx context.Context, userDID, orgID string, filter
 		var threatInt int
 		if err := rows.Scan(
 			&r.IntentID, &r.InitiatorDID, &r.InitiatorName, &r.OrgID,
-			&r.StartedAt, &endedAt, &r.Status, &r.ReviewStatus, &threatInt,
+			&r.StartedAt, &endedAt, &r.Status, &r.ChainStatus, &r.ReviewStatus, &threatInt,
 			&r.FlowType, &r.Executor, &r.ChainDepth,
 			&r.InteractionsCount, &r.AgentsCount, &r.ToolsCount, &r.Apps, &r.ThreatCount,
 			&firstAt, &lastAt, &r.Title,
@@ -1746,157 +1755,6 @@ func (t *IntentTx) MergeIntentBranch(intentID string, chainDepth int, threatDete
 	return err
 }
 
-// pendingBranchPayload is the JSON blob stored in pending_branches.payload.
-// Rows written earlier also carry "insertedKeys", which is ignored.
-type pendingBranchPayload struct {
-	InsertedIDs []string `json:"insertedIds"`
-}
-
-// InsertPendingBranch records, keyed by the /rubix/v1/tx response's result.id,
-// which hops this call inserted — the only way to find those rows again once
-// the /rubix/v1/signature call arrives as a separate HTTP request.
-func (d *DB) InsertPendingBranch(reqID, intentID string, insertedIDs []string) error {
-	payload, err := json.Marshal(pendingBranchPayload{InsertedIDs: insertedIDs})
-	if err != nil {
-		return err
-	}
-	_, err = d.conn.Exec(
-		`INSERT INTO pending_branches (req_id, intent_id, payload) VALUES ($1, $2, $3)
-		 ON CONFLICT (req_id) DO UPDATE SET intent_id = $2, payload = $3, created_at = NOW()`,
-		reqID, intentID, string(payload),
-	)
-	return err
-}
-
-// DeletePendingBranch removes the tracking row once /rubix/v1/signature
-// confirms the txn succeeded — nothing else needs to change, since intent_id
-// was already correct from insert time.
-func (d *DB) DeletePendingBranch(reqID string) error {
-	_, err := d.conn.Exec(`DELETE FROM pending_branches WHERE req_id = $1`, reqID)
-	return err
-}
-
-// RollbackBranch deletes one txn's hops (its branch, by interaction_id) from
-// an intent, under the intent's lock. Every branch stores its own copy of its
-// hops, so no other txn's rows are touched. Threat rows only the deleted hops
-// pointed to are deleted too, and the intent's interaction_ids and
-// threat_detected are recomputed — or the intent row is deleted when no hop is
-// left.
-func (d *DB) RollbackBranch(intentID string, ids []string) (int64, int64, error) {
-	tx, err := d.conn.Begin()
-	if err != nil {
-		return 0, 0, err
-	}
-	defer tx.Rollback() // no-op after a successful Commit
-
-	// Same per-intent lock as WithIntentLock, so a rollback can't interleave
-	// with another txn of this intent being stored.
-	if err := lockIntent(tx, intentID); err != nil {
-		return 0, 0, err
-	}
-
-	toolRows, err := tx.Query(`SELECT DISTINCT unnest(tool_keys) FROM new_interactions WHERE interaction_id = ANY($1)`, pq.Array(ids))
-	if err != nil {
-		return 0, 0, err
-	}
-	toolKeys, err := scanStrings(toolRows)
-	if err != nil {
-		return 0, 0, err
-	}
-
-	var interactionsDeleted int64
-	var threatIDs []string
-	rows, err := tx.Query(`DELETE FROM new_interactions WHERE intent_id = $1 AND interaction_id = ANY($2)
-		RETURNING COALESCE(threat_id, '')`, intentID, pq.Array(ids))
-	if err != nil {
-		return 0, 0, err
-	}
-	for rows.Next() {
-		var threatID string
-		if err := rows.Scan(&threatID); err != nil {
-			rows.Close()
-			return 0, 0, err
-		}
-		interactionsDeleted++
-		if threatID != "" {
-			threatIDs = append(threatIDs, threatID)
-		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, 0, err
-	}
-	if len(threatIDs) > 0 {
-		if _, err := tx.Exec(`DELETE FROM threats WHERE id = ANY($1)
-			AND NOT EXISTS (SELECT 1 FROM new_interactions ni WHERE ni.threat_id = threats.id)`, pq.Array(threatIDs)); err != nil {
-			return 0, 0, err
-		}
-	}
-
-	remaining, err := hopIDs(tx, intentID)
-	if err != nil {
-		return 0, 0, err
-	}
-	var intentsDeleted int64
-	if len(remaining) == 0 {
-		res, err := tx.Exec(`DELETE FROM new_intents WHERE intent_id = $1`, intentID)
-		if err != nil {
-			return 0, 0, err
-		}
-		intentsDeleted, _ = res.RowsAffected()
-	} else {
-		SortHopIDs(intentID, remaining)
-		remainingJSON, err := json.Marshal(remaining)
-		if err != nil {
-			return 0, 0, err
-		}
-		if _, err := tx.Exec(`
-			UPDATE new_intents SET
-				interaction_ids = $2,
-				threat_detected = CASE WHEN EXISTS (SELECT 1 FROM new_interactions WHERE intent_id = $1 AND threat = 1) THEN 1 ELSE 0 END
-			WHERE intent_id = $1`, intentID, string(remainingJSON)); err != nil {
-			return 0, 0, err
-		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return 0, 0, err
-	}
-	// The hops are gone whatever happens here. A failure leaves the tools'
-	// totals behind until the next SyncTools that touches them.
-	if err := d.refreshTools(toolKeys); err != nil {
-		log.Printf("[tools] rollback of intent %s: %v", intentID, err)
-	}
-	return interactionsDeleted, intentsDeleted, nil
-}
-
-// RollbackPendingBranch is RollbackBranch for the /rubix/v1/signature failure
-// path: it looks up which hops belong to reqID (that call is a separate HTTP
-// request from the /tx call that inserted them), rolls them back, and removes
-// the tracking row. found=false means nothing was ever tracked under reqID.
-func (d *DB) RollbackPendingBranch(reqID string) (interactionsDeleted, intentsDeleted int64, found bool, err error) {
-	var intentID, payloadJSON string
-	err = d.conn.QueryRow(`SELECT intent_id, payload FROM pending_branches WHERE req_id = $1`, reqID).Scan(&intentID, &payloadJSON)
-	if err == sql.ErrNoRows {
-		return 0, 0, false, nil
-	}
-	if err != nil {
-		return 0, 0, false, err
-	}
-	var payload pendingBranchPayload
-	if err := json.Unmarshal([]byte(payloadJSON), &payload); err != nil {
-		return 0, 0, false, err
-	}
-	interactionsDeleted, intentsDeleted, err = d.RollbackBranch(intentID, payload.InsertedIDs)
-	if err != nil {
-		return 0, 0, false, err
-	}
-	if err := d.DeletePendingBranch(reqID); err != nil {
-		return 0, 0, false, err
-	}
-	return interactionsDeleted, intentsDeleted, true, nil
-}
-
 func (d *DB) CountInteractionsByAgent(agentDID string) (int, error) {
 	var total int
 	err := d.conn.QueryRow(
@@ -1973,7 +1831,7 @@ func (d *DB) GetIntentsByOrg(ctx context.Context, orgID string, filter IntentFil
 		SELECT ni.intent_id, ni.initiator_did,
 		       COALESCE(NULLIF(u.name, ''), NULLIF(ag_init.name, ''), NULLIF(ni.initiator_name, ''), ''),
 		       COALESCE(ni.organization_id, ''),
-		       ni.started_at, ni.ended_at, ni.status, COALESCE(ni.review_status, 'Unreviewed'), ni.threat_detected,
+		       ni.started_at, ni.ended_at, ni.status, ni.chain_status, COALESCE(ni.review_status, 'Unreviewed'), ni.threat_detected,
 		       COALESCE(ni.flow_type, ''), COALESCE(ni.executor, 'user'), COALESCE(ni.chain_depth, 0),
 		       COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) AS interactions_count,
 		       COUNT(DISTINCT CASE WHEN a.did IS NOT NULL THEN i.interacted_to_did END) AS agents_count,
@@ -2008,7 +1866,7 @@ func (d *DB) GetIntentsByOrg(ctx context.Context, orgID string, filter IntentFil
 		var threatInt int
 		if err := rows.Scan(
 			&r.IntentID, &r.InitiatorDID, &r.InitiatorName, &r.OrgID,
-			&r.StartedAt, &endedAt, &r.Status, &r.ReviewStatus, &threatInt,
+			&r.StartedAt, &endedAt, &r.Status, &r.ChainStatus, &r.ReviewStatus, &threatInt,
 			&r.FlowType, &r.Executor, &r.ChainDepth,
 			&r.InteractionsCount, &r.AgentsCount, &r.ToolsCount, &r.Apps, &r.ThreatCount,
 			&firstAt, &lastAt, &r.Title,
@@ -2053,7 +1911,7 @@ func (d *DB) GetAgentIntents(agentDID, orgID string, limit, offset int) ([]*Inte
 		SELECT ni.intent_id, ni.initiator_did,
 		       COALESCE(NULLIF(u.name, ''), NULLIF(ag_init.name, ''), NULLIF(ni.initiator_name, ''), ''),
 		       COALESCE(ni.organization_id, ''),
-		       ni.started_at, ni.ended_at, ni.status, COALESCE(ni.review_status, 'Unreviewed'), ni.threat_detected,
+		       ni.started_at, ni.ended_at, ni.status, ni.chain_status, COALESCE(ni.review_status, 'Unreviewed'), ni.threat_detected,
 		       COALESCE(ni.flow_type, ''), COALESCE(ni.executor, 'user'), COALESCE(ni.chain_depth, 0),
 		       COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) AS interactions_count,
 		       COUNT(DISTINCT CASE WHEN a.did IS NOT NULL THEN i.interacted_to_did END) AS agents_count,
@@ -2090,7 +1948,7 @@ func (d *DB) GetAgentIntents(agentDID, orgID string, limit, offset int) ([]*Inte
 		var threatInt int
 		if err := rows.Scan(
 			&r.IntentID, &r.InitiatorDID, &r.InitiatorName, &r.OrgID,
-			&r.StartedAt, &endedAt, &r.Status, &r.ReviewStatus, &threatInt,
+			&r.StartedAt, &endedAt, &r.Status, &r.ChainStatus, &r.ReviewStatus, &threatInt,
 			&r.FlowType, &r.Executor, &r.ChainDepth,
 			&r.InteractionsCount, &r.AgentsCount, &r.ToolsCount, &r.Apps, &r.ThreatCount,
 			&firstAt, &lastAt, &r.Title,
@@ -2179,7 +2037,7 @@ func (d *DB) GetIntentInfo(intentID string) (*IntentRecord, error) {
 		SELECT ni.intent_id, ni.initiator_did,
 		       COALESCE(NULLIF(u.name, ''), NULLIF(ag_init.name, ''), NULLIF(ni.initiator_name, ''), ''),
 		       COALESCE(ni.organization_id, ''),
-		       ni.started_at, ni.ended_at, ni.status, COALESCE(ni.review_status, 'Unreviewed'), ni.threat_detected,
+		       ni.started_at, ni.ended_at, ni.status, ni.chain_status, COALESCE(ni.review_status, 'Unreviewed'), ni.threat_detected,
 		       COALESCE(ni.flow_type, ''), COALESCE(ni.executor, 'user'), COALESCE(ni.chain_depth, 0),
 		       COUNT(DISTINCT COALESCE(NULLIF(i.signature, ''), i.interaction_id)) AS interactions_count,
 		       COUNT(DISTINCT CASE WHEN a.did IS NOT NULL THEN i.interacted_to_did END) AS agents_count,
@@ -2198,7 +2056,7 @@ func (d *DB) GetIntentInfo(intentID string) (*IntentRecord, error) {
 		GROUP BY ni.intent_id, u.name, ag_init.name`, intentID,
 	).Scan(
 		&r.IntentID, &r.InitiatorDID, &r.InitiatorName, &orgID,
-		&r.StartedAt, &endedAt, &r.Status, &r.ReviewStatus, &threatInt,
+		&r.StartedAt, &endedAt, &r.Status, &r.ChainStatus, &r.ReviewStatus, &threatInt,
 		&r.FlowType, &r.Executor, &r.ChainDepth,
 		&r.InteractionsCount, &r.AgentsCount, &r.ToolsCount, &r.Apps,
 		&firstAt, &lastAt,
@@ -2332,7 +2190,7 @@ func (d *DB) GetIntentsByTool(keyHash, orgID string, limit, offset int) ([]*Inte
 		SELECT ni.intent_id, ni.initiator_did,
 		       COALESCE(NULLIF(u.name, ''), NULLIF(ag_init.name, ''), NULLIF(ni.initiator_name, ''), ''),
 		       COALESCE(ni.organization_id, ''),
-		       ni.started_at, ni.ended_at, ni.status, ni.threat_detected,
+		       ni.started_at, ni.ended_at, ni.status, ni.chain_status, ni.threat_detected,
 		       COALESCE(ni.flow_type, ''), COALESCE(ni.executor, 'user'), COALESCE(ni.chain_depth, 0),
 		       COUNT(DISTINCT COALESCE(NULLIF(ix.signature, ''), ix.interaction_id)) AS interactions_count,
 		       COUNT(DISTINCT CASE WHEN a.did IS NOT NULL THEN ix.interacted_to_did END) AS agents_count,
@@ -2371,7 +2229,7 @@ func (d *DB) GetIntentsByTool(keyHash, orgID string, limit, offset int) ([]*Inte
 		var threatInt int
 		if err := rows.Scan(
 			&r.IntentID, &r.InitiatorDID, &r.InitiatorName, &r.OrgID,
-			&r.StartedAt, &endedAt, &r.Status, &threatInt,
+			&r.StartedAt, &endedAt, &r.Status, &r.ChainStatus, &threatInt,
 			&r.FlowType, &r.Executor, &r.ChainDepth,
 			&r.InteractionsCount, &r.AgentsCount, &r.ToolsCount, &r.Apps, &r.ThreatCount,
 			&firstAt, &lastAt, &r.Title,
@@ -3293,10 +3151,6 @@ func (d *DB) GetThreatByID(id string) (*ThreatRecord, error) {
 // StoreThreat writes a threat row in the intent's transaction, so it commits
 // or rolls back with the interactions that point to it. A row with this id
 // already there (the same envelope in an earlier txn of the intent) is kept.
-//
-// It must run under the intent's lock: a rollback of another branch deletes
-// threat rows no interaction points to, and could otherwise delete this one
-// between this txn finding it and its interactions pointing to it.
 func (t *IntentTx) StoreThreat(id, intentID, interactionID string, threatCode int, message string, at time.Time) error {
 	_, err := t.tx.Exec(`
 		INSERT INTO threats (id, intent_id, interaction_id, time, threat_code, message)

@@ -42,7 +42,7 @@ func TestNextBranch(t *testing.T) {
 	}{
 		{"new intent", nil, 1},
 		{"after two txns", []string{"nft1-1.1", "nft1-1.2", "nft1-2.1", "nft1-2.2"}, 3},
-		{"a rolled-back branch's number is not reused while a later one exists",
+		{"a deleted branch's number is not reused while a later one exists",
 			[]string{"nft1-1.1", "nft1-3.1"}, 4},
 		{"older ids are not counted", []string{"nft1-1", "nft1-2-a-1"}, 1},
 	}
