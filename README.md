@@ -462,7 +462,7 @@ Not yet implemented.
 ### Policy Upload / Retrieval
 
 #### `POST /upload-user-policy`
-Uploads a `.md` or `.txt` file (max 1 MB) as the logged-in user's policy.
+Uploads a `.md` or `.txt` file (max 10 MB) as the logged-in user's policy.
 
 **Form data:** `file=<file>`
 

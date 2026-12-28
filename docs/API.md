@@ -2335,7 +2335,7 @@ Approving adds the agent to the requester's access list.
 
 ## 18. Policies
 
-Uploaded files must be `.md` or `.txt`, at most 1 MB.
+Uploaded files must be `.md` or `.txt`, at most 10 MB.
 
 ### POST /dashboard/v1/upload-user-policy
 

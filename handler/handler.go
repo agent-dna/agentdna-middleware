@@ -3773,9 +3773,9 @@ func readPolicyFile(c *gin.Context) (string, bool) {
 		return "", false
 	}
 
-	const maxSize = 1 << 20 // 1 MB
+	const maxSize = 10 << 20 // 10 MB
 	if fileHeader.Size > maxSize {
-		c.JSON(http.StatusBadRequest, Response{Status: false, Message: "file too large (max 1 MB)"})
+		c.JSON(http.StatusBadRequest, Response{Status: false, Message: "file too large (max 10 MB)"})
 		return "", false
 	}
 
