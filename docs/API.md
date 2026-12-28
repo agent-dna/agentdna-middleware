@@ -237,6 +237,9 @@ type Interaction = {
   message: string
 }
 
+// 0 processing (stored, not confirmed yet), 1 successful, 2 failed
+type ChainStatus = 0 | 1 | 2
+
 type IntentSummary = {
   intentID: string
   title: string               // first 5 words of titleFull
@@ -246,6 +249,7 @@ type IntentSummary = {
   startedAt: Time
   endedAt?: Time
   status: string              // "completed" for stored intents
+  chainStatus: ChainStatus    // 2 if any txn failed, else 0 if any is unresolved, else 1
   reviewStatus: "Unreviewed" | "Acknowledged" | "Flagged"
   threatDetected: boolean
   threatCount: number
@@ -967,23 +971,24 @@ Page & { interactionList: Interaction[] }   // note: interactionList, singular
 
 **Auth:** Session + key
 
-**Query:** `page` (page size 10), `filter` = `all` (default), `threats` or `safe`
+**Query:** `page` (page size 10), `filter` = `all` (default), `threats`, `safe` or `failed`
 
 **200** `data`
 ```ts
 Page & {                      // total and totalPages follow the filter
   intentsList: IntentSummary[]
-  filter: "all" | "threats" | "safe"
+  filter: "all" | "threats" | "safe" | "failed"
   counts: {                   // ignore the filter
     all: number
     threats: number           // intents with at least one threat
     safe: number
     incidents: number         // interactions with a threat
+    failed: number            // intents with at least one txn that failed on chain
   }
 }
 ```
 
-**Errors:** `400` `filter must be threats, safe or all`
+**Errors:** `400` `filter must be threats, safe, failed or all`
 
 ### GET /dashboard/v1/user-intents
 
@@ -1013,6 +1018,15 @@ Page & { intentsList: IntentSummary[] }
   startedAt: Time
   endedAt?: Time
   status: string
+  chainStatus: ChainStatus
+  txns: {                          // each time this intent was sent to the chain
+    branch: number                 // its interactions are <intentID>-<branch>.<n>
+    chainStatus: ChainStatus
+    transactionID: string          // on-chain id, "" until successful
+    error: string                  // why it failed or is still unresolved, else ""
+    createdAt: Time
+    updatedAt: Time
+  }[]                              // txns stored before this field existed are not listed; they succeeded
   reviewStatus: string
   threatDetected: boolean
   warnings: WarningCount[]
@@ -2494,7 +2508,7 @@ type Envelope = {
 }
 ```
 
-If `/tx` or `/signature` fails, the intent data stored for that transaction is rolled back.
+The intent is stored before it is sent, with `chainStatus` 0. `/signature` succeeding sets 1. `/tx` or `/signature` failing sets 2 and records the reason. Nothing is deleted: a failed transaction stays visible and counted. If the node's reply to `/signature` is missing or unreadable, the status stays 0, because the transaction may be on chain.
 
 **Errors added by the middleware** (standard envelope, except `502`)
 
@@ -2503,4 +2517,5 @@ If `/tx` or `/signature` fails, the intent data stored for that transaction is r
 | 400 | | `invalid intent_workflow transaction: <reason>` |
 | 403 | `UNREGISTERED_ACTOR` | A DID is not a registered user, agent or admin service. `data: { unregisteredDIDs: string[] }` |
 | 503 | `ACTOR_CHECK_FAILED` | The registration check failed. Safe to retry. |
+| 503 | `STORE_FAILED` | The intent could not be stored, so it was not sent to the node. Safe to retry. |
 | 502 | | Node unreachable. Empty body. |
