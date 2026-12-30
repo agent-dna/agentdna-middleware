@@ -68,8 +68,11 @@ func (in *authEvidenceInput) expiresAt() *int64 {
 // StoreAuthEvidence takes authentication evidence from an observation point.
 //
 //	POST /core/v1/auth-evidence
-//	Header: X-API-Key: <api_key>
+//	Header: X-Admin-Service-Key or X-API-Key
 //	Body:   {"records": [ ... ]}
+//
+// The AgentDNA gateway has no API key: it sends its admin service key, and its
+// records belong to this middleware's organization.
 //
 // A batch, because one run makes many calls and a request per call from inside
 // a request path is a lot of connections.
@@ -78,31 +81,35 @@ func (in *authEvidenceInput) expiresAt() *int64 {
 // when the run finishes. Records are stored as they come and matched at read
 // time, which is also what quarantines records naming a request we never saw.
 func (h *Handler) StoreAuthEvidence(c *gin.Context) {
-	user, ok := h.userFromAPIKey(c)
-	if !ok {
-		log.Printf("[auth-evidence] store: rejected, API key check failed status=%d", c.Writer.Status())
-		return
+	orgID := h.orgID
+	if !h.validAdminServiceKey(c) {
+		user, ok := h.userFromAPIKey(c)
+		if !ok {
+			log.Printf("[auth-evidence] store: rejected, no valid admin service key or API key status=%d", c.Writer.Status())
+			return
+		}
+		orgID = user.OrgID
 	}
 
 	raw, err := io.ReadAll(c.Request.Body)
 	if err != nil {
-		log.Printf("[auth-evidence] store: read body failed org=%s err=%v", user.OrgID, err)
+		log.Printf("[auth-evidence] store: read body failed org=%s err=%v", orgID, err)
 		c.JSON(http.StatusBadRequest, Response{Status: false, Message: "invalid body"})
 		return
 	}
 	// The body exactly as the observer sent it, before any field is dropped
 	// by the struct below.
-	log.Printf("[auth-evidence] store: raw body org=%s: %s", user.OrgID, raw)
+	log.Printf("[auth-evidence] store: raw body org=%s: %s", orgID, raw)
 
 	var body struct {
 		Records []authEvidenceInput `json:"records"`
 	}
 	if err := json.Unmarshal(raw, &body); err != nil {
-		log.Printf("[auth-evidence] store: invalid body org=%s err=%v", user.OrgID, err)
+		log.Printf("[auth-evidence] store: invalid body org=%s err=%v", orgID, err)
 		c.JSON(http.StatusBadRequest, Response{Status: false, Message: "invalid body"})
 		return
 	}
-	log.Printf("[auth-evidence] store: received %d record(s) org=%s", len(body.Records), user.OrgID)
+	log.Printf("[auth-evidence] store: received %d record(s) org=%s", len(body.Records), orgID)
 
 	stored := 0
 	var storedRequests []string // for one warnings recompute after the batch
@@ -141,7 +148,7 @@ func (h *Handler) StoreAuthEvidence(c *gin.Context) {
 			Scopes:             in.Scopes,
 			Roles:              in.Roles,
 		}
-		inserted, err := h.db.StoreAuthEvidence(record, user.OrgID)
+		inserted, err := h.db.StoreAuthEvidence(record, orgID)
 		switch {
 		case err != nil:
 			log.Printf("[auth-evidence] store: record[%d] request_id=%q FAILED: %v", idx, in.RequestID, err)
@@ -159,7 +166,7 @@ func (h *Handler) StoreAuthEvidence(c *gin.Context) {
 			}
 		}
 	}
-	log.Printf("[auth-evidence] store: stored %d of %d record(s) org=%s", stored, len(body.Records), user.OrgID)
+	log.Printf("[auth-evidence] store: stored %d of %d record(s) org=%s", stored, len(body.Records), orgID)
 
 	// A key over the rejection limit is flagged first, so the recompute below
 	// already sees it as flagged (5107).
