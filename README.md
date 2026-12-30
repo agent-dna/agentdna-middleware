@@ -64,7 +64,7 @@ curl -s -X POST http://localhost:9000/create-admin \
 | `SESSION_COOKIE_SECURE` | No | `true` (default); set `false` only for plain-http local development |
 | `SESSION_COOKIE_DOMAIN` | No | Optional cookie `Domain` attribute |
 | `AGENT_SERVICE_URL` | No | Base URL of the agent microservice |
-| `ADMIN_SERVICE_URL` | Yes for admin features | Base URL of the admin server |
+| `ADMIN_SERVICE_URL` | Yes for admin features and gateway registration | Base URL of the admin server |
 | `SERVICE_API_KEY` | Yes, once the admin server requires it | Shared secret sent as `X-Service-Key` on every admin server call. Must equal the admin server's `SERVICE_API_KEY` (64 characters or more). Never put it in dashboard code. |
 | `ADMIN_SERVICE_KEY` | Yes for the AgentDNA gateway | Secret shared with the AgentDNA gateway, which sends it as `X-Admin-Service-Key` to `POST /core/v1/register-admin-service` and `POST /core/v1/admin/safelist`. Use a different value from `SERVICE_API_KEY`. Unset: the first answers `503`, the second accepts only `X-API-Key`. |
 | `CREATE_AGENT_ENDPOINT` | No | Base URL for the create-agent endpoint, e.g. `http://localhost:8001/` |

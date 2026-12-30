@@ -3254,7 +3254,7 @@ func (h *Handler) ToolInfo(c *gin.Context) {
 // server. It fails when the admin server rejects the user (e.g. the email or
 // user ID is already registered there).
 func (h *Handler) callRegisterUser(userID, email, apiKey string) error {
-	return h.postAdmin("callRegisterUser",
+	return h.postAdmin(adminHTTP, "callRegisterUser",
 		map[string]string{"user_id": userID, "email": email, "api_key": apiKey},
 		"agent-admin", "v1", "users")
 }
@@ -3333,9 +3333,9 @@ func (h *Handler) callAdmin(ctx context.Context, tag, method string, payload, ou
 // {"status": bool, "message": string} reply. A status=false reply returns an
 // *adminRejectedError carrying the admin's message; anything else that goes
 // wrong (bad URL, transport error, timeout, non-JSON body) is a plain error.
-// Callers run it inside a DB transaction just before commit, so adminHTTP's
-// 10s timeout bounds how long that transaction (and its locks) stays open.
-func (h *Handler) postAdmin(tag string, payload map[string]string, path ...string) error {
+// A caller that runs it inside a DB transaction just before commit keeps that
+// transaction (and its locks) open for up to client's timeout.
+func (h *Handler) postAdmin(client *http.Client, tag string, payload map[string]string, path ...string) error {
 	endpoint, err := joinURL(h.adminServiceURL, path...)
 	if err != nil {
 		return fmt.Errorf("%s: %v", tag, err)
@@ -3343,14 +3343,18 @@ func (h *Handler) postAdmin(tag string, payload map[string]string, path ...strin
 	log.Printf("[%s] POST %s payload=%v", tag, endpoint, redactAPIKey(payload))
 
 	b, _ := json.Marshal(payload)
-	resp, err := h.postAdminServer(adminHTTP, endpoint, "application/json", bytes.NewReader(b))
+	resp, err := h.postAdminServer(client, endpoint, "application/json", bytes.NewReader(b))
 	if err != nil {
 		log.Printf("[%s] http error: %v", tag, err)
-		return fmt.Errorf("failed to reach admin server: %v", err)
+		return fmt.Errorf("failed to reach admin server: %w", err)
 	}
 	defer resp.Body.Close()
 
-	rawBody, _ := io.ReadAll(resp.Body)
+	rawBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		log.Printf("[%s] reading reply: %v", tag, err)
+		return fmt.Errorf("failed to read admin server reply: %w", err)
+	}
 	log.Printf("[%s] status=%d body=%s", tag, resp.StatusCode, string(rawBody))
 
 	var result struct {

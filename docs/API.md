@@ -384,7 +384,7 @@ Creates a pending agent creation request and emails the org's admins.
 
 ### POST /core/v1/register-admin-service
 
-Registers the AgentDNA gateway service. Its DID is then accepted as an actor in transactions, and interactions show its name. Safe to repeat: the same `did` with a new `name` or `type` updates it.
+Registers the AgentDNA gateway service, here and on the admin server (`POST /agent-admin/v1/admin-services/register`), which safelists new services. Every call is forwarded, repeats included; repeating does not re-safelist a denylisted service. If the admin server does not accept it, the call fails with `502` or `504` but the service stays stored here; register again to retry. Its DID is then accepted as an actor in transactions, and interactions show its name. Safe to repeat: the same `did` with a new `name` or `type` updates it.
 
 **Auth:** Admin service key, the middleware's `ADMIN_SERVICE_KEY`
 
@@ -404,11 +404,11 @@ Registers the AgentDNA gateway service. Its DID is then accepted as an actor in 
 { name: string; did: string; type: string }
 ```
 
-**Errors:** `400` `name and did are required` or `invalid request body` · `401` `invalid or missing X-Admin-Service-Key` · `500` · `503` the middleware has no `ADMIN_SERVICE_KEY` set
+**Errors:** `400` `name and did are required` or `invalid request body` · `401` `invalid or missing X-Admin-Service-Key` · `500` · `502` the admin server rejected it (its message is returned) or is unavailable · `503` the middleware has no `ADMIN_SERVICE_KEY` set · `504` the admin server timed out (60 seconds)
 
 ### POST /core/v1/admin/safelist
 
-Splits a list of DIDs (agents, users or tools) into safelisted and denylisted. Relays the admin server's `POST /agent-admin/v1/safelist/check`: the body is passed on and its answer returned unchanged. Duplicates are dropped, unknown DIDs are denylisted, and the order is not guaranteed.
+Splits a list of DIDs (agents, users or admin services) into safelisted and denylisted. Relays the admin server's `POST /agent-admin/v1/safelist/check`: the body is passed on and its answer returned unchanged. Duplicates are dropped, unknown DIDs are denylisted, and the order is not guaranteed.
 
 **Auth:** `X-Admin-Service-Key` or `X-API-Key`, either one
 
