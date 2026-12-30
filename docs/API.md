@@ -48,7 +48,7 @@ There is no `Authorization: Bearer` header. The cookie is set by the login endpo
 |---|---|
 | `Cookie: agentdna_session=<token>` | Every session endpoint |
 | `X-API-Key: <api_key>` | `/core/v1/*`, except `did-by-email` and `register-admin-service` |
-| `X-Admin-Service-Key: <secret>` | `/core/v1/register-admin-service`; `/core/v1/admin/safelist` when no `X-API-Key` is sent |
+| `X-Admin-Service-Key: <secret>` | `/core/v1/register-admin-service`; `/core/v1/admin/safelist` and `/core/v1/auth-evidence` when no `X-API-Key` is sent |
 | `Content-Type: application/json` | Requests with a JSON body |
 | `Content-Type: multipart/form-data; boundary=...` | File uploads (let the client set the boundary) |
 | `Origin` | Set by the browser. On session endpoints, a non-GET request from an origin that is neither in `CORS_ALLOWED_ORIGINS` nor the API's own is rejected with `403`. |
@@ -123,7 +123,7 @@ Pages start at 1. Missing or invalid values fall back to the default. Page size 
 | POST | [`/core/v1/register-admin-service`](#post-corev1register-admin-service) | Admin service key |
 | POST | [`/core/v1/admin/safelist`](#post-corev1adminsafelist) | API key or admin service key |
 | GET | [`/core/v1/did-by-email`](#get-corev1did-by-email) | None |
-| POST | [`/core/v1/auth-evidence`](#post-corev1auth-evidence) | API key |
+| POST | [`/core/v1/auth-evidence`](#post-corev1auth-evidence) | API key or admin service key |
 | POST | [`/dashboard/v1/login`](#post-dashboardv1login) | None |
 | POST | [`/dashboard/v1/login/send-otp`](#post-dashboardv1loginsend-otp) | None |
 | POST | [`/dashboard/v1/login/verify-otp`](#post-dashboardv1loginverify-otp) | None |
@@ -454,9 +454,9 @@ An unknown email is `200` with an empty `did`, not `404`.
 
 Stores authentication evidence from an observation point (MCP server, gateway).
 
-**Auth:** API key
+**Auth:** `X-Admin-Service-Key` or `X-API-Key`, either one. Records sent with the admin service key belong to the middleware's `ORG_ID`; with an API key, to its user's organization.
 
-**Headers:** `X-API-Key`, `Content-Type: application/json`
+**Headers:** `X-Admin-Service-Key` or `X-API-Key`, `Content-Type: application/json`
 
 **Body**
 ```ts

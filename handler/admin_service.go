@@ -27,7 +27,7 @@ const defaultAdminServiceType = "admin:gateway"
 func adminServiceKeyFromEnv() string {
 	key := strings.TrimSpace(os.Getenv("ADMIN_SERVICE_KEY"))
 	if key == "" {
-		log.Printf("[config] WARNING ADMIN_SERVICE_KEY is not set — /core/v1/register-admin-service will refuse every call, and /core/v1/admin/safelist will accept only X-API-Key")
+		log.Printf("[config] WARNING ADMIN_SERVICE_KEY is not set — /core/v1/register-admin-service will refuse every call, and /core/v1/admin/safelist and /core/v1/auth-evidence will accept only X-API-Key")
 	}
 	return key
 }
