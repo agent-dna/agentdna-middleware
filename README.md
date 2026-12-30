@@ -220,7 +220,7 @@ last_interacted_at TIMESTAMPTZ,
 agents_list        TEXT[]              -- DIDs of the agents that called it
 ```
 
-> Tools have no DID and are not registered by any endpoint. Auth evidence with `source = 'server_out'` adds them, and `new_interactions.tool_keys` links each interaction to its tools (evidence `request_id` = interaction `signature`).
+> Tools have no DID and are not registered by any endpoint. Auth evidence with `source` `server_in` or `server_out` and a `res_info` adds them, and `new_interactions.tool_keys` links each interaction to its tools (evidence `request_id` = interaction `signature`).
 
 #### `new_requests`
 ```sql

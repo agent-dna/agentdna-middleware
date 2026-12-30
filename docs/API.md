@@ -474,7 +474,7 @@ Stores authentication evidence from an observation point (MCP server, gateway).
     observed_at?: number        // Unix seconds, may be fractional; defaults to now
     intent_id?: string
     checks?: { check_type: string; status: string; message: string }[]
-    res_info?: { name: string; key_hash: string }   // on "server_out", registers the tool
+    res_info?: { name: string; key_hash: string }   // on "server_in" or "server_out", registers the tool
     status_code?: number | null            // HTTP answer
     sealed_credential_id?: string          // sealed credential that travelled with the call
     audience?: string[] | null
@@ -1521,7 +1521,7 @@ Revokes or safelists a user on the admin server, for all their DIDs.
 
 A **tool** is the MCP server or gateway an agent calls. An **app** is a destination that tool calls in turn (see [Resources](#14-resources-and-credentials)).
 
-Tools have no DID and are not registered by any call. They come from [auth evidence](#post-corev1auth-evidence) with `source: "server_out"`: `res_info.key_hash` is the tool's id and `res_info.name` its name (the newest one wins). A tool is linked to the interactions whose signature is the evidence's `request_id`.
+Tools have no DID and are not registered by any call. They come from [auth evidence](#post-corev1auth-evidence) with `source: "server_in"` or `"server_out"`: `res_info.key_hash` is the tool's id and `res_info.name` its name (the newest one wins). A tool is linked to the interactions whose signature is the evidence's `request_id`.
 
 `totalInteractions` counts each request once; the paged `interactions` list can hold more, because it returns every stored copy.
 
