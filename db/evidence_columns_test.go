@@ -74,3 +74,59 @@ func TestAuthEvidenceNewColumns(t *testing.T) {
 		t.Errorf("%d auth_evidence rows have NULL in a new column", nulls)
 	}
 }
+
+// The fields added with SDK PR #93 are stored and read back; a record without
+// them reads as unknown. A second call to the same place is still ignored.
+func TestAuthEvidenceTokenColumns(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	d := New(dsn)
+	defer d.Close()
+	const org = "evtok-test-org"
+	cleanup := func() {
+		d.conn.Exec(`DELETE FROM auth_evidence WHERE organization_id = $1`, org)
+		d.conn.Exec(`DELETE FROM new_interactions WHERE organization_id = $1`, org)
+	}
+	cleanup()
+	defer cleanup()
+	if _, err := d.conn.Exec(`INSERT INTO new_interactions (interaction_id, intent_id, organization_id, signature)
+		VALUES ('evtok-i1', 'evtok-intent', $1, 'evtok-sig')`, org); err != nil {
+		t.Fatal(err)
+	}
+
+	at, later, exp, code := 100.0, 200.0, int64(1797843776), 401
+	full := AuthEvidenceRecord{RequestID: "evtok-sig", Source: "client_out", Destination: "x", ObservedAt: &at,
+		StatusCode: &code, SealedCredentialID: "sealed", Audience: []string{"a, b", "c"}, ExpiresAt: &exp, Scopes: []string{}, Roles: []string{"r"}}
+	repeat := full
+	repeat.ObservedAt = &later
+	bare := AuthEvidenceRecord{RequestID: "evtok-sig", Source: "server_in"}
+	for i, c := range []struct {
+		r    AuthEvidenceRecord
+		want bool
+	}{{full, true}, {repeat, false}, {bare, true}} {
+		if ok, err := d.StoreAuthEvidence(&c.r, org); err != nil || ok != c.want {
+			t.Fatalf("store %d: inserted=%v err=%v, want %v", i, ok, err, c.want)
+		}
+	}
+	got, err := d.GetAuthEvidenceByIntent("evtok-intent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got["evtok-sig"]) != 2 {
+		t.Fatalf("got %d rows, want 2", len(got["evtok-sig"]))
+	}
+	for _, r := range got["evtok-sig"] {
+		if r.Source == "server_in" {
+			if r.StatusCode != nil || r.SealedCredentialID != "" || r.Audience != nil || r.ExpiresAt != nil || r.Scopes != nil || r.Roles != nil {
+				t.Errorf("bare row should read as unknown: %+v", r)
+			}
+			continue
+		}
+		if *r.StatusCode != code || r.SealedCredentialID != "sealed" || *r.ExpiresAt != exp ||
+			!reflect.DeepEqual(r.Audience, full.Audience) || r.Scopes == nil || len(r.Scopes) != 0 || !reflect.DeepEqual(r.Roles, full.Roles) {
+			t.Errorf("new fields did not round-trip: %+v", r)
+		}
+	}
+}

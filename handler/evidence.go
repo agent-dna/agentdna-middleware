@@ -40,6 +40,29 @@ type authEvidenceInput struct {
 		Name    string `json:"name"`
 		KeyHash string `json:"key_hash"`
 	} `json:"res_info"`
+
+	// Any of these can be missing, null or empty.
+	StatusCode         *int     `json:"status_code"`
+	SealedCredentialID string   `json:"sealed_credential_id"`
+	Audience           []string `json:"audience"`
+	// Seconds since 1970, copied from an unverified token. A float so that a
+	// nonsense value can't fail the whole batch; see expiresAt.
+	ExpiresAt *float64 `json:"expires_at"`
+	Scopes    []string `json:"scopes"`
+	Roles     []string `json:"roles"`
+}
+
+// maxExpiresAt is the end of the year 9999, the last a timestamp can show in JSON.
+const maxExpiresAt = 253402300799
+
+// expiresAt is expires_at in whole seconds, or nil when it is missing or not a
+// usable time.
+func (in *authEvidenceInput) expiresAt() *int64 {
+	if in.ExpiresAt == nil || *in.ExpiresAt < 0 || *in.ExpiresAt > maxExpiresAt {
+		return nil
+	}
+	s := int64(*in.ExpiresAt)
+	return &s
 }
 
 // StoreAuthEvidence takes authentication evidence from an observation point.
@@ -110,6 +133,13 @@ func (h *Handler) StoreAuthEvidence(c *gin.Context) {
 			Checks:       in.Checks,
 			ResName:      in.resName(),
 			ResKeyHash:   in.resKeyHash(),
+
+			StatusCode:         in.StatusCode,
+			SealedCredentialID: in.SealedCredentialID,
+			Audience:           in.Audience,
+			ExpiresAt:          in.expiresAt(),
+			Scopes:             in.Scopes,
+			Roles:              in.Roles,
 		}
 		inserted, err := h.db.StoreAuthEvidence(record, user.OrgID)
 		switch {
@@ -216,6 +246,29 @@ func authCheckEntries(checks []db.AuthCheck) []AuthCheckEntry {
 	return out
 }
 
+// TokenFacts are the evidence fields that can be unknown, as the API returns
+// them: null when the observer could not tell, never "none" or "no limits".
+type TokenFacts struct {
+	StatusCode         *int       `json:"statusCode"`
+	SealedCredentialID *string    `json:"sealedCredentialID"`
+	Audience           []string   `json:"audience"`
+	ExpiresAt          *time.Time `json:"expiresAt"`
+	Scopes             []string   `json:"scopes"`
+	Roles              []string   `json:"roles"`
+}
+
+func tokenFacts(r *db.AuthEvidenceRecord) TokenFacts {
+	f := TokenFacts{StatusCode: r.StatusCode, Audience: r.Audience, Scopes: r.Scopes, Roles: r.Roles}
+	if r.SealedCredentialID != "" {
+		f.SealedCredentialID = &r.SealedCredentialID
+	}
+	if r.ExpiresAt != nil {
+		t := time.Unix(*r.ExpiresAt, 0).UTC()
+		f.ExpiresAt = &t
+	}
+	return f
+}
+
 // authEvidenceRow is one stored auth_evidence row as the dashboard sees it.
 type authEvidenceRow struct {
 	RequestID    string     `json:"requestID"`
@@ -233,6 +286,7 @@ type authEvidenceRow struct {
 	IntentID string           `json:"intentID"`
 	Checks   []AuthCheckEntry `json:"checks"`
 	ResInfo  ResInfoEntry     `json:"resInfo"`
+	TokenFacts
 }
 
 // interactionAuthEvidence is one interaction of the intent with the evidence
@@ -290,6 +344,7 @@ func buildIntentAuthEvidence(
 				IntentID:     r.IntentID,
 				Checks:       authCheckEntries(r.Checks),
 				ResInfo:      ResInfoEntry{Name: r.ResName, KeyHash: r.ResKeyHash},
+				TokenFacts:   tokenFacts(r),
 			}
 			if r.ObservedAt != nil {
 				t := time.UnixMicro(int64(*r.ObservedAt * 1e6)).UTC()

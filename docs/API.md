@@ -475,6 +475,12 @@ Stores authentication evidence from an observation point (MCP server, gateway).
     intent_id?: string
     checks?: { check_type: string; status: string; message: string }[]
     res_info?: { name: string; key_hash: string }   // on "server_out", registers the tool
+    status_code?: number | null            // HTTP answer
+    sealed_credential_id?: string          // sealed credential that travelled with the call
+    audience?: string[] | null
+    expires_at?: number | null             // Unix seconds
+    scopes?: string[] | null
+    roles?: string[] | null
   }[]
 }
 ```
@@ -1076,6 +1082,12 @@ Page & { intentsList: IntentSummary[] }
       intentID: string
       checks: AuthCheck[]
       resInfo: ResInfo
+      statusCode: number | null    // HTTP answer; null when not seen
+      sealedCredentialID: string | null
+      audience: string[] | null    // this and the next three are the token's own claims,
+      expiresAt: Time | null       // unverified; null means "cannot tell", not "no limits"
+      scopes: string[] | null
+      roles: string[] | null
     }[]
   })[]
 }
@@ -1123,6 +1135,12 @@ Only the interactions that have evidence, branch by branch in chain order.
       intentID: string
       checks: AuthCheck[]
       resInfo: ResInfo
+      statusCode: number | null    // HTTP answer; null when not seen
+      sealedCredentialID: string | null
+      audience: string[] | null    // this and the next three are the token's own claims,
+      expiresAt: Time | null       // unverified; null means "cannot tell", not "no limits"
+      scopes: string[] | null
+      roles: string[] | null
     }[]
   }[]
 }

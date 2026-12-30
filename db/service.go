@@ -3216,6 +3216,18 @@ type AuthEvidenceRecord struct {
 	// hash of its gateway API key.
 	ResName    string
 	ResKeyHash string
+
+	// The HTTP answer; nil when the observer saw none.
+	StatusCode *int
+	// The sealed credential that travelled with the call, "" when none did. On
+	// the agent's record it sits beside the person's credential, linking the two.
+	SealedCredentialID string
+	// The token's own claims, never verified. Nil means "cannot tell", never
+	// "no limits"; an empty list is one the token really carried.
+	Audience  []string
+	ExpiresAt *int64 // seconds since 1970
+	Scopes    []string
+	Roles     []string
 }
 
 // StoreAuthEvidence saves one record.
@@ -4105,14 +4117,17 @@ func (d *DB) StoreAuthEvidence(r *AuthEvidenceRecord, orgID string) (inserted bo
 		INSERT INTO auth_evidence
 		  (request_id, source, run_id, auth_method, credential_id, identity_id, identity_name,
 		   auth_status, key_version, destination, organization_id, observed_at,
-		   intent_id, checks, res_name, res_key_hash)
+		   intent_id, checks, res_name, res_key_hash,
+		   status_code, sealed_credential_id, audience, expires_at, scopes, roles)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
 		        COALESCE(to_timestamp($12), NOW()),
-		        $13, $14::jsonb, $15, $16)
+		        $13, $14::jsonb, $15, $16,
+		        $17, NULLIF($18, ''), $19, to_timestamp($20), $21, $22)
 		ON CONFLICT (request_id, source, destination) DO NOTHING`,
 		r.RequestID, r.Source, r.RunID, r.AuthMethod, r.CredentialID, r.IdentityID, r.IdentityName,
 		r.AuthStatus, r.KeyVersion, r.Destination, orgID, r.ObservedAt,
 		r.IntentID, string(checks), r.ResName, r.ResKeyHash,
+		r.StatusCode, r.SealedCredentialID, pq.Array(r.Audience), r.ExpiresAt, pq.Array(r.Scopes), pq.Array(r.Roles),
 	)
 	if err != nil {
 		return false, err
@@ -4137,7 +4152,9 @@ func (d *DB) GetAuthEvidenceByIntent(intentID string) (map[string][]*AuthEvidenc
 		       COALESCE(e.auth_method, ''), COALESCE(e.credential_id, ''), e.identity_id, e.identity_name,
 		       COALESCE(e.auth_status, ''), COALESCE(e.key_version, ''), COALESCE(e.destination, ''),
 		       EXTRACT(EPOCH FROM e.observed_at)::float8,
-		       e.intent_id, e.checks, e.res_name, e.res_key_hash
+		       e.intent_id, e.checks, e.res_name, e.res_key_hash,
+		       e.status_code, COALESCE(e.sealed_credential_id, ''), e.audience,
+		       EXTRACT(EPOCH FROM e.expires_at)::bigint, e.scopes, e.roles
 		FROM auth_evidence e
 		JOIN new_interactions i
 		  ON i.signature = e.request_id
@@ -4156,7 +4173,8 @@ func (d *DB) GetAuthEvidenceByIntent(intentID string) (map[string][]*AuthEvidenc
 		var checks []byte
 		if err := rows.Scan(&r.RequestID, &r.Source, &r.RunID, &r.AuthMethod,
 			&r.CredentialID, &r.IdentityID, &r.IdentityName, &r.AuthStatus, &r.KeyVersion, &r.Destination, &r.ObservedAt,
-			&r.IntentID, &checks, &r.ResName, &r.ResKeyHash); err != nil {
+			&r.IntentID, &checks, &r.ResName, &r.ResKeyHash,
+			&r.StatusCode, &r.SealedCredentialID, pq.Array(&r.Audience), &r.ExpiresAt, pq.Array(&r.Scopes), pq.Array(&r.Roles)); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(checks, &r.Checks); err != nil {

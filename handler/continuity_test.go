@@ -401,9 +401,9 @@ func TestAuthEvidenceEntriesNewColumns(t *testing.T) {
 	}
 	want := `[` +
 		`{"requestID":"SIG-1","source":"server_in","runID":"","destination":"did:adna:validation-service","authMethod":"bearer_jwt","credentialID":"","identityID":null,"identityName":null,"authStatus":"unknown","keyVersion":"","observedAt":"",` +
-		`"intentID":"INTENT-1","checks":[{"checkType":"cbac","status":"failed","message":""},{"checkType":"safelist","status":"skipped","message":"not safelisted: did:example:agent"}],"resInfo":{"name":"Support Gateway","keyHash":"abc123"}},` +
+		`"intentID":"INTENT-1","checks":[{"checkType":"cbac","status":"failed","message":""},{"checkType":"safelist","status":"skipped","message":"not safelisted: did:example:agent"}],"resInfo":{"name":"Support Gateway","keyHash":"abc123"},"statusCode":null,"sealedCredentialID":null,"audience":null,"expiresAt":null,"scopes":null,"roles":null},` +
 		`{"requestID":"SIG-1","source":"server_out","runID":"","destination":"https://api.example.com","authMethod":"","credentialID":"","identityID":null,"identityName":null,"authStatus":"","keyVersion":"","observedAt":"",` +
-		`"intentID":"","checks":[],"resInfo":{"name":"","keyHash":""}}` +
+		`"intentID":"","checks":[],"resInfo":{"name":"","keyHash":""},"statusCode":null,"sealedCredentialID":null,"audience":null,"expiresAt":null,"scopes":null,"roles":null}` +
 		`]`
 	if string(b) != want {
 		t.Errorf("got  %s\nwant %s", b, want)

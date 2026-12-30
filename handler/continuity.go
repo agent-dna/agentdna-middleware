@@ -289,6 +289,7 @@ type AuthEvidenceEntry struct {
 	IntentID string           `json:"intentID"`
 	Checks   []AuthCheckEntry `json:"checks"`
 	ResInfo  ResInfoEntry     `json:"resInfo"`
+	TokenFacts
 }
 
 // authEvidenceEntries returns every row recorded for one request, sorted by
@@ -316,6 +317,7 @@ func authEvidenceEntries(records []*db.AuthEvidenceRecord) []AuthEvidenceEntry {
 			IntentID:     r.IntentID,
 			Checks:       authCheckEntries(r.Checks),
 			ResInfo:      ResInfoEntry{Name: r.ResName, KeyHash: r.ResKeyHash},
+			TokenFacts:   tokenFacts(r),
 		})
 	}
 	sort.SliceStable(out, func(a, b int) bool {
