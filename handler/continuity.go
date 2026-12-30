@@ -131,14 +131,19 @@ func compareCredentials(first, second *db.AuthEvidenceRecord) (same, comparable 
 // the next leg - what the server presented to its own backend - and is meant to
 // carry a different credential. Comparing it would report a mismatch on every
 // hop that did its job.
+//
+// A request can be sent more than once, for example again with a fresh token
+// after a 401. Each point is then compared by its first call only: the first
+// token against the second would read as a mismatch.
 func evidenceForHop(records []*db.AuthEvidenceRecord) HopEvidence {
 	if len(records) == 0 {
 		return HopEvidence{Status: EvidenceNotObserved}
 	}
 
-	// The query does not order its rows. Sorting by source, then destination,
-	// is what makes the same evidence always read the same way.
-	sort.Slice(records, func(a, b int) bool {
+	// The query orders its rows by time. Sorting by source, then destination,
+	// and keeping that order within them, is what makes the same evidence always
+	// read the same way.
+	sort.SliceStable(records, func(a, b int) bool {
 		if records[a].Source != records[b].Source {
 			return records[a].Source < records[b].Source
 		}
@@ -147,7 +152,7 @@ func evidenceForHop(records []*db.AuthEvidenceRecord) HopEvidence {
 
 	view := HopEvidence{Status: EvidenceObserved}
 	onWire := make([]*db.AuthEvidenceRecord, 0, len(records))
-	for _, r := range records {
+	for i, r := range records {
 		if len(view.Sources) == 0 || view.Sources[len(view.Sources)-1] != r.Source {
 			view.Sources = append(view.Sources, r.Source)
 		}
@@ -160,7 +165,7 @@ func evidenceForHop(records []*db.AuthEvidenceRecord) HopEvidence {
 				IdentityName: r.IdentityName,
 				AuthStatus:   r.AuthStatus,
 			})
-		} else {
+		} else if i == 0 || records[i-1].Source != r.Source || records[i-1].Destination != r.Destination {
 			onWire = append(onWire, r)
 		}
 	}

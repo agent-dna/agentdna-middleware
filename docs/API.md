@@ -490,7 +490,7 @@ Stores authentication evidence from an observation point (MCP server, gateway).
 { stored: number }   // newly stored records
 ```
 
-Records without `request_id` or `source`, repeats of the same `(request_id, source, destination)`, and records that fail to store are skipped. The call still returns `200`, so compare `stored` with what you sent.
+Records without `request_id` or `source`, repeats of the same `(request_id, source, destination, observed_at)` (without `observed_at`, of the first three), and records that fail to store are skipped. The call still returns `200`, so compare `stored` with what you sent.
 
 **Errors:** `400` `invalid body` · `401`
 

@@ -421,11 +421,10 @@ func New(dsn string) *DB {
 		-- nothing having been observed. Collapsing the two makes the analysis
 		-- claim an identity change it never saw.
 		--
-		-- The key is (request_id, source, destination). One request is seen by
-		-- more than one point - a server records what arrived and what it then
-		-- sent onward - and one server can call several backends while serving
-		-- it. Without source and destination in the key, all but the first of
-		-- those rows would be dropped.
+		-- One request is seen by more than one point - a server records what
+		-- arrived and what it then sent onward - and while serving it a server
+		-- can call several backends, or the same one more than once. So a row is
+		-- unique by request, source, destination and time: see keepEveryCall.
 		CREATE TABLE IF NOT EXISTS auth_evidence (
 			request_id      TEXT NOT NULL,
 			source          TEXT NOT NULL,
@@ -436,10 +435,9 @@ func New(dsn string) *DB {
 			identity_name   TEXT,
 			auth_status     TEXT DEFAULT 'unknown',
 			key_version     TEXT DEFAULT '',
-			destination     TEXT DEFAULT '',
+			destination     TEXT NOT NULL DEFAULT '',
 			organization_id TEXT DEFAULT '',
-			observed_at     TIMESTAMPTZ DEFAULT NOW(),
-			PRIMARY KEY (request_id, source, destination)
+			observed_at     TIMESTAMPTZ DEFAULT NOW()
 		);
 	`)
 	if err != nil {
@@ -655,6 +653,9 @@ func New(dsn string) *DB {
 	createIndexIfMissing(conn, "idx_auth_evidence_credential", `CREATE INDEX IF NOT EXISTS idx_auth_evidence_credential ON auth_evidence (credential_id)`)
 	createIndexIfMissing(conn, "auth_evidence_run_idx", `CREATE INDEX IF NOT EXISTS auth_evidence_run_idx ON auth_evidence (run_id)`)
 	if err := addAuthEvidenceColumns(conn); err != nil {
+		log.Fatalf("[db] %v", err)
+	}
+	if err := keepEveryCall(conn); err != nil {
 		log.Fatalf("[db] %v", err)
 	}
 	conn.Exec(`CREATE TABLE IF NOT EXISTS apps (
