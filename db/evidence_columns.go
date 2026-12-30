@@ -147,6 +147,40 @@ func addAuthEvidenceColumns(conn *sql.DB) error {
 	)
 }
 
+// keepEveryCall makes auth_evidence unique by request, source, destination and
+// time. The primary key it had before left out the time, so only the first call
+// a request made to each destination was kept. Like addMissingColumns, it takes
+// a lock only when there is something to change.
+func keepEveryCall(conn *sql.DB) error {
+	var done bool
+	if err := conn.QueryRow(`SELECT EXISTS (SELECT 1 FROM pg_indexes
+		WHERE schemaname = current_schema() AND indexname = 'auth_evidence_call_idx')`).Scan(&done); err != nil {
+		return fmt.Errorf("auth_evidence: read indexes: %w", err)
+	}
+	if done {
+		return nil
+	}
+	tx, err := conn.Begin()
+	if err != nil {
+		return fmt.Errorf("auth_evidence: begin: %w", err)
+	}
+	defer tx.Rollback() // no-op after Commit
+	for _, stmt := range []string{
+		`SET LOCAL lock_timeout = '` + migrationLockTimeout + `'`,
+		`ALTER TABLE auth_evidence DROP CONSTRAINT IF EXISTS auth_evidence_pkey`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS auth_evidence_call_idx ON auth_evidence (request_id, source, destination, observed_at)`,
+	} {
+		if _, err := tx.Exec(stmt); err != nil {
+			return fmt.Errorf("auth_evidence: keep every call: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("auth_evidence: commit: %w", err)
+	}
+	log.Printf("[db] auth_evidence: now keeps every call a request makes")
+	return nil
+}
+
 // createIndexIfMissing runs ddl, a CREATE INDEX IF NOT EXISTS, only when no
 // index called name exists yet. CREATE INDEX locks its table against writes
 // before it checks IF NOT EXISTS, so running it on every start waits for any

@@ -53,6 +53,9 @@ func TestFlagCredentialOnRejections(t *testing.T) {
 	evidence("aftest-r1", "server_in", "aftest-key", "rejected")
 	evidence("aftest-r2", "server_in", "aftest-key", "rejected")
 	evidence("aftest-r2", "gateway", "aftest-key", " Rejected ")
+	for range 10 { // r2 sent again and again is still one rejected request
+		evidence("aftest-r2", "server_in", "aftest-key", "rejected")
+	}
 	evidence("aftest-r3", "server_in", "aftest-key", "accepted")
 	check("at the limit", "aftest-key", false, 2, "active")
 

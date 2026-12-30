@@ -3238,7 +3238,9 @@ type AuthEvidenceRecord struct {
 // Records arrive while a run is still in flight, long before its signed chain
 // lands, so nothing is attached to an interaction here. That happens at read
 // time in GetAuthEvidenceByIntent. Re-sending the same (request_id, source,
-// destination) is a no-op rather than an error; inserted reports which it was.
+// destination, observed_at) is a no-op rather than an error; inserted reports
+// which it was. Without a time, two calls can't be told apart, so only the
+// first is kept.
 // RecordResourceAccess records that the request with this signature reached
 // destination using credentialID, against the intent that request belongs to.
 //
@@ -4119,11 +4121,13 @@ func (d *DB) StoreAuthEvidence(r *AuthEvidenceRecord, orgID string) (inserted bo
 		   auth_status, key_version, destination, organization_id, observed_at,
 		   intent_id, checks, res_name, res_key_hash,
 		   status_code, sealed_credential_id, audience, expires_at, scopes, roles)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-		        COALESCE(to_timestamp($12), NOW()),
-		        $13, $14::jsonb, $15, $16,
-		        $17, NULLIF($18, ''), $19, to_timestamp($20), $21, $22)
-		ON CONFLICT (request_id, source, destination) DO NOTHING`,
+		SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+		       COALESCE(to_timestamp($12::float8), NOW()),
+		       $13, $14::jsonb, $15, $16,
+		       $17, NULLIF($18, ''), $19, to_timestamp($20), $21, $22
+		WHERE $12::float8 IS NOT NULL
+		   OR NOT EXISTS (SELECT 1 FROM auth_evidence WHERE request_id = $1 AND source = $2 AND destination = $10)
+		ON CONFLICT (request_id, source, destination, observed_at) DO NOTHING`,
 		r.RequestID, r.Source, r.RunID, r.AuthMethod, r.CredentialID, r.IdentityID, r.IdentityName,
 		r.AuthStatus, r.KeyVersion, r.Destination, orgID, r.ObservedAt,
 		r.IntentID, string(checks), r.ResName, r.ResKeyHash,
@@ -4136,7 +4140,8 @@ func (d *DB) StoreAuthEvidence(r *AuthEvidenceRecord, orgID string) (inserted bo
 	return n > 0, nil
 }
 
-// GetAuthEvidenceByIntent returns one intent's evidence, keyed by request id.
+// GetAuthEvidenceByIntent returns one intent's evidence, keyed by request id,
+// oldest first.
 //
 // The join to new_interactions is the quarantine. Nothing verifies the ids an
 // agent puts in an MCP message, so one could name another run's request. Any
@@ -4151,7 +4156,7 @@ func (d *DB) GetAuthEvidenceByIntent(intentID string) (map[string][]*AuthEvidenc
 		SELECT DISTINCT e.request_id, e.source, COALESCE(e.run_id, ''),
 		       COALESCE(e.auth_method, ''), COALESCE(e.credential_id, ''), e.identity_id, e.identity_name,
 		       COALESCE(e.auth_status, ''), COALESCE(e.key_version, ''), COALESCE(e.destination, ''),
-		       EXTRACT(EPOCH FROM e.observed_at)::float8,
+		       EXTRACT(EPOCH FROM e.observed_at)::float8 AS observed_at,
 		       e.intent_id, e.checks, e.res_name, e.res_key_hash,
 		       e.status_code, COALESCE(e.sealed_credential_id, ''), e.audience,
 		       EXTRACT(EPOCH FROM e.expires_at)::bigint, e.scopes, e.roles
@@ -4159,7 +4164,8 @@ func (d *DB) GetAuthEvidenceByIntent(intentID string) (map[string][]*AuthEvidenc
 		JOIN new_interactions i
 		  ON i.signature = e.request_id
 		 AND i.organization_id = e.organization_id
-		WHERE i.intent_id = $1`,
+		WHERE i.intent_id = $1
+		ORDER BY observed_at`,
 		intentID,
 	)
 	if err != nil {

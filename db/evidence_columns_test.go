@@ -105,7 +105,7 @@ func TestAuthEvidenceTokenColumns(t *testing.T) {
 	for i, c := range []struct {
 		r    AuthEvidenceRecord
 		want bool
-	}{{full, true}, {repeat, false}, {bare, true}} {
+	}{{full, true}, {repeat, true}, {full, false}, {bare, true}, {bare, false}} {
 		if ok, err := d.StoreAuthEvidence(&c.r, org); err != nil || ok != c.want {
 			t.Fatalf("store %d: inserted=%v err=%v, want %v", i, ok, err, c.want)
 		}
@@ -114,8 +114,11 @@ func TestAuthEvidenceTokenColumns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got["evtok-sig"]) != 2 {
-		t.Fatalf("got %d rows, want 2", len(got["evtok-sig"]))
+	if len(got["evtok-sig"]) != 3 {
+		t.Fatalf("got %d rows, want 3", len(got["evtok-sig"]))
+	}
+	if first, second := *got["evtok-sig"][0].ObservedAt, *got["evtok-sig"][1].ObservedAt; first != at || second != later {
+		t.Errorf("want oldest first, got %v then %v", first, second)
 	}
 	for _, r := range got["evtok-sig"] {
 		if r.Source == "server_in" {
@@ -128,5 +131,48 @@ func TestAuthEvidenceTokenColumns(t *testing.T) {
 			!reflect.DeepEqual(r.Audience, full.Audience) || r.Scopes == nil || len(r.Scopes) != 0 || !reflect.DeepEqual(r.Roles, full.Roles) {
 			t.Errorf("new fields did not round-trip: %+v", r)
 		}
+	}
+}
+
+// A database made before every call was kept has the old key and rows under it.
+// Starting on it changes the key and keeps the rows.
+//
+// Needs a disposable Postgres: TEST_DATABASE_URL=postgres://... go test ./db/
+func TestKeepEveryCallUpgradesAnOldTable(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	const org = "evkey-test-org"
+	d := New(dsn)
+	for _, stmt := range []string{
+		`DROP INDEX auth_evidence_call_idx`,
+		`ALTER TABLE auth_evidence ADD CONSTRAINT auth_evidence_pkey PRIMARY KEY (request_id, source, destination)`,
+		`INSERT INTO auth_evidence (request_id, source, destination, organization_id, observed_at) VALUES
+			('evkey-timed', 'server_out', 'api.test', 'evkey-test-org', to_timestamp(100)),
+			('evkey-untimed', 'server_out', 'api.test', 'evkey-test-org', NULL)`,
+	} {
+		if _, err := d.conn.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.Close()
+
+	New(dsn).Close()
+	d = New(dsn) // a second start changes nothing
+	defer d.Close()
+	defer d.conn.Exec(`DELETE FROM auth_evidence WHERE organization_id = $1`, org)
+
+	later := 200.0
+	again := &AuthEvidenceRecord{RequestID: "evkey-timed", Source: "server_out", Destination: "api.test", ObservedAt: &later}
+	if stored, err := d.StoreAuthEvidence(again, org); err != nil || !stored {
+		t.Fatalf("second call: stored=%v err=%v", stored, err)
+	}
+	var count int
+	if err := d.conn.QueryRow(`SELECT COUNT(*) FROM auth_evidence WHERE organization_id = $1`, org).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 3 {
+		t.Errorf("want the 2 old rows and the new call, got %d rows", count)
 	}
 }

@@ -314,6 +314,55 @@ func TestBothEndsDisagreeWhenTheCredentialChangedInFlight(t *testing.T) {
 	}
 }
 
+// The agent records the person's credential with the sealed one beside it, and
+// the gateway sees only the sealed one, so the sealed ones are compared.
+func TestSealedCredentialsAreCompared(t *testing.T) {
+	arrived := db.AuthEvidenceRecord{Source: "server_in", AuthMethod: "sealed", CredentialID: "sealed-A", SealedCredentialID: "sealed-A", KeyVersion: "v1"}
+
+	for name, test := range map[string]struct {
+		sent db.AuthEvidenceRecord
+		want string
+	}{
+		"same sealed credential":      {db.AuthEvidenceRecord{AuthMethod: "bearer_jwt", CredentialID: "cred-user", SealedCredentialID: "sealed-A"}, EvidenceConfirmed},
+		"another sealed credential":   {db.AuthEvidenceRecord{AuthMethod: "bearer_jwt", CredentialID: "cred-user", SealedCredentialID: "sealed-B"}, EvidenceMismatch},
+		"sealed credential passed on": {db.AuthEvidenceRecord{AuthMethod: "sealed", CredentialID: "sealed-A"}, EvidenceConfirmed},
+		"nothing was sent":            {db.AuthEvidenceRecord{AuthMethod: "none"}, EvidenceMismatch},
+		"SDK before 0.8.0b2":          {db.AuthEvidenceRecord{AuthMethod: "bearer_jwt", CredentialID: "cred-user"}, EvidenceObserved},
+	} {
+		sent, received := test.sent, arrived
+		sent.Source, sent.KeyVersion = "client_out", "v1"
+
+		got := evidenceForHop([]*db.AuthEvidenceRecord{&received, &sent})
+
+		if got.Status != test.want {
+			t.Errorf("%s: want %q, got %q", name, test.want, got.Status)
+		}
+		if got.CredentialID != test.sent.CredentialID {
+			t.Errorf("%s: the hop should show the credential the agent sent, got %q", name, got.CredentialID)
+		}
+	}
+}
+
+// A call sent again with a fresh token after a 401 was not changed in flight.
+// Every backend call is still listed.
+func TestACallSentAgainWithAFreshTokenIsNotAMismatch(t *testing.T) {
+	got := evidenceForHop([]*db.AuthEvidenceRecord{
+		{Source: "client_out", Destination: "tool", CredentialID: "cred-old", AuthStatus: "rejected", KeyVersion: "v1"},
+		{Source: "server_in", Destination: "server", CredentialID: "cred-old", KeyVersion: "v1"},
+		{Source: "client_out", Destination: "tool", CredentialID: "cred-fresh", AuthStatus: "accepted", KeyVersion: "v1"},
+		{Source: "server_in", Destination: "server", CredentialID: "cred-fresh", KeyVersion: "v1"},
+		{Source: "server_out", Destination: "api.test", AuthStatus: "accepted"},
+		{Source: "server_out", Destination: "api.test", AuthStatus: "rejected"},
+	})
+
+	if got.Status != EvidenceConfirmed || got.CredentialID != "cred-old" {
+		t.Errorf("want the first call, confirmed, got %+v", got)
+	}
+	if len(got.BackendCalls) != 2 || got.BackendCalls[0].AuthStatus != "accepted" || got.BackendCalls[1].AuthStatus != "rejected" {
+		t.Errorf("want both backend calls in order, got %+v", got.BackendCalls)
+	}
+}
+
 // The query does not order its rows, so the hop must not be described by
 // whichever record happened to come back first.
 func TestTheHopIsDescribedByAWireRecordWhateverTheOrder(t *testing.T) {
