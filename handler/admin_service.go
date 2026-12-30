@@ -16,6 +16,10 @@ import (
 // middleware sends to the admin server.
 const adminServiceKeyHeader = "X-Admin-Service-Key"
 
+// defaultAdminServiceType is the type of a service that registers without one,
+// as SDKs from before the field do.
+const defaultAdminServiceType = "admin:gateway"
+
 // adminServiceKeyFromEnv reads ADMIN_SERVICE_KEY. Without it no service can
 // register.
 func adminServiceKeyFromEnv() string {
@@ -37,11 +41,11 @@ func (h *Handler) validAdminServiceKey(c *gin.Context) bool {
 	return subtle.ConstantTimeCompare(got[:], want[:]) == 1
 }
 
-// RegisterAdminService registers the AgentDNA gateway service by name and DID.
-// Repeating a call is safe; a new name replaces the old one.
+// RegisterAdminService registers the AgentDNA gateway service by name, DID and
+// type. Repeating a call is safe; a new name or type replaces the old one.
 // POST /core/v1/register-admin-service
 // Header: X-Admin-Service-Key: <ADMIN_SERVICE_KEY>
-// Body:   {"name": "...", "did": "..."}
+// Body:   {"name": "...", "did": "...", "type": "admin:gateway"}; type is optional
 func (h *Handler) RegisterAdminService(c *gin.Context) {
 	if h.adminServiceKey == "" {
 		log.Printf("[RegisterAdminService] refused: ADMIN_SERVICE_KEY is not set")
@@ -57,6 +61,7 @@ func (h *Handler) RegisterAdminService(c *gin.Context) {
 	var req struct {
 		Name string `json:"name"`
 		DID  string `json:"did"`
+		Type string `json:"type"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, Response{Status: false, Message: "invalid request body"})
@@ -68,16 +73,21 @@ func (h *Handler) RegisterAdminService(c *gin.Context) {
 		return
 	}
 
-	created, err := h.db.StoreAdminService(req.DID, req.Name, h.orgID)
+	req.Type = strings.TrimSpace(req.Type)
+	if req.Type == "" {
+		req.Type = defaultAdminServiceType
+	}
+
+	created, err := h.db.StoreAdminService(req.DID, req.Name, req.Type, h.orgID)
 	if err != nil {
-		log.Printf("[RegisterAdminService] store failed did=%q name=%q err=%v", req.DID, req.Name, err)
+		log.Printf("[RegisterAdminService] store failed did=%q name=%q type=%q err=%v", req.DID, req.Name, req.Type, err)
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: "failed to register admin service"})
 		return
 	}
-	log.Printf("[RegisterAdminService] registered did=%q name=%q new=%t", req.DID, req.Name, created)
+	log.Printf("[RegisterAdminService] registered did=%q name=%q type=%q new=%t", req.DID, req.Name, req.Type, created)
 	msg := "admin service registered"
 	if !created {
 		msg = "admin service already registered, details updated"
 	}
-	c.JSON(http.StatusOK, Response{Status: true, Message: msg, Data: gin.H{"name": req.Name, "did": req.DID}})
+	c.JSON(http.StatusOK, Response{Status: true, Message: msg, Data: gin.H{"name": req.Name, "did": req.DID, "type": req.Type}})
 }

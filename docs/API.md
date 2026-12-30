@@ -384,7 +384,7 @@ Creates a pending agent creation request and emails the org's admins.
 
 ### POST /core/v1/register-admin-service
 
-Registers the AgentDNA gateway service. Its DID is then accepted as an actor in transactions, and interactions show its name. Safe to repeat: the same `did` with a new `name` renames it.
+Registers the AgentDNA gateway service. Its DID is then accepted as an actor in transactions, and interactions show its name. Safe to repeat: the same `did` with a new `name` or `type` updates it.
 
 **Auth:** Admin service key, the middleware's `ADMIN_SERVICE_KEY`
 
@@ -395,12 +395,13 @@ Registers the AgentDNA gateway service. Its DID is then accepted as an actor in 
 {
   name: string   // required
   did: string    // required
+  type?: string  // default "admin:gateway", also when empty
 }
 ```
 
 **200** `message: "admin service registered"`, or `"admin service already registered, details updated"` on a repeat. `data`:
 ```ts
-{ name: string; did: string }
+{ name: string; did: string; type: string }
 ```
 
 **Errors:** `400` `name and did are required` or `invalid request body` · `401` `invalid or missing X-Admin-Service-Key` · `500` · `503` the middleware has no `ADMIN_SERVICE_KEY` set

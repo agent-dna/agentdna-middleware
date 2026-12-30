@@ -128,7 +128,7 @@ Tables are auto-created on startup with `CREATE TABLE IF NOT EXISTS`. New column
 | `new_interactions` | `interaction_id` | Individual hops extracted from intent chains |
 | `new_intents` | `intent_id` | Intent sessions (one intent = one chain NFT) |
 | `new_tools` | `key_hash` | Tools (MCP servers, gateways) called by agents, taken from auth evidence |
-| `admin_services` | `did` | Services registered by `POST /core/v1/register-admin-service` (the AgentDNA gateway) |
+| `admin_services` | `did` | Services registered by `POST /core/v1/register-admin-service` (the AgentDNA gateway), with their `type` (default `admin:gateway`) |
 | `new_requests` | `request_id` | Agent deployment and agent-access workflow requests |
 
 ### Schemas

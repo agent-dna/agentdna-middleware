@@ -668,10 +668,17 @@ func New(dsn string) *DB {
 	if _, err := conn.Exec(`CREATE TABLE IF NOT EXISTS admin_services (
 		did             TEXT PRIMARY KEY,
 		name            TEXT NOT NULL,
+		type            TEXT NOT NULL DEFAULT 'admin:gateway',
 		organization_id TEXT NOT NULL DEFAULT '',
 		created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	)`); err != nil {
 		log.Fatalf("[db] admin_services: %v", err)
+	}
+	// Services registered before the type column were all gateways.
+	if err := addMissingColumns(conn, "admin_services", []column{
+		{"type", "TEXT NOT NULL DEFAULT 'admin:gateway'"},
+	}); err != nil {
+		log.Fatalf("[db] %v", err)
 	}
 
 	conn.Exec(`CREATE TABLE IF NOT EXISTS threats (
