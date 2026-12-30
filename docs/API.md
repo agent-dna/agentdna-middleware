@@ -384,7 +384,7 @@ Creates a pending agent creation request and emails the org's admins.
 
 ### POST /core/v1/register-admin-service
 
-Registers the AgentDNA gateway service. Its DID is then accepted as an actor in transactions, and interactions show its name. Safe to repeat: the same `did` with a new `name` renames it.
+Registers the AgentDNA gateway service, here and on the admin server (`POST /agent-admin/v1/admin-services/register`), which safelists new services. Every call is forwarded, repeats included; repeating does not re-safelist a denylisted service. If the admin server does not accept it, the call fails with `502` or `504` but the service stays stored here; register again to retry. Its DID is then accepted as an actor in transactions, and interactions show its name. Safe to repeat: the same `did` with a new `name` or `type` updates it.
 
 **Auth:** Admin service key, the middleware's `ADMIN_SERVICE_KEY`
 
@@ -395,19 +395,20 @@ Registers the AgentDNA gateway service. Its DID is then accepted as an actor in 
 {
   name: string   // required
   did: string    // required
+  type?: string  // default "admin:gateway", also when empty
 }
 ```
 
 **200** `message: "admin service registered"`, or `"admin service already registered, details updated"` on a repeat. `data`:
 ```ts
-{ name: string; did: string }
+{ name: string; did: string; type: string }
 ```
 
-**Errors:** `400` `name and did are required` or `invalid request body` · `401` `invalid or missing X-Admin-Service-Key` · `500` · `503` the middleware has no `ADMIN_SERVICE_KEY` set
+**Errors:** `400` `name and did are required` or `invalid request body` · `401` `invalid or missing X-Admin-Service-Key` · `500` · `502` the admin server rejected it (its message is returned) or is unavailable · `503` the middleware has no `ADMIN_SERVICE_KEY` set · `504` the admin server timed out (60 seconds)
 
 ### POST /core/v1/admin/safelist
 
-Splits a list of DIDs (agents, users or tools) into safelisted and denylisted. Relays the admin server's `POST /agent-admin/v1/safelist/check`: the body is passed on and its answer returned unchanged. Duplicates are dropped, unknown DIDs are denylisted, and the order is not guaranteed.
+Splits a list of DIDs (agents, users or admin services) into safelisted and denylisted. Relays the admin server's `POST /agent-admin/v1/safelist/check`: the body is passed on and its answer returned unchanged. Duplicates are dropped, unknown DIDs are denylisted, and the order is not guaranteed.
 
 **Auth:** `X-Admin-Service-Key` or `X-API-Key`, either one
 
@@ -474,7 +475,13 @@ Stores authentication evidence from an observation point (MCP server, gateway).
     observed_at?: number        // Unix seconds, may be fractional; defaults to now
     intent_id?: string
     checks?: { check_type: string; status: string; message: string }[]
-    res_info?: { name: string; key_hash: string }   // on "server_out", registers the tool
+    res_info?: { name: string; key_hash: string }   // on "server_in" or "server_out", registers the tool
+    status_code?: number | null            // HTTP answer
+    sealed_credential_id?: string          // sealed credential that travelled with the call
+    audience?: string[] | null
+    expires_at?: number | null             // Unix seconds
+    scopes?: string[] | null
+    roles?: string[] | null
   }[]
 }
 ```
@@ -1076,6 +1083,12 @@ Page & { intentsList: IntentSummary[] }
       intentID: string
       checks: AuthCheck[]
       resInfo: ResInfo
+      statusCode: number | null    // HTTP answer; null when not seen
+      sealedCredentialID: string | null
+      audience: string[] | null    // this and the next three are the token's own claims,
+      expiresAt: Time | null       // unverified; null means "cannot tell", not "no limits"
+      scopes: string[] | null
+      roles: string[] | null
     }[]
   })[]
 }
@@ -1123,6 +1136,12 @@ Only the interactions that have evidence, branch by branch in chain order.
       intentID: string
       checks: AuthCheck[]
       resInfo: ResInfo
+      statusCode: number | null    // HTTP answer; null when not seen
+      sealedCredentialID: string | null
+      audience: string[] | null    // this and the next three are the token's own claims,
+      expiresAt: Time | null       // unverified; null means "cannot tell", not "no limits"
+      scopes: string[] | null
+      roles: string[] | null
     }[]
   }[]
 }
@@ -1503,7 +1522,7 @@ Revokes or safelists a user on the admin server, for all their DIDs.
 
 A **tool** is the MCP server or gateway an agent calls. An **app** is a destination that tool calls in turn (see [Resources](#14-resources-and-credentials)).
 
-Tools have no DID and are not registered by any call. They come from [auth evidence](#post-corev1auth-evidence) with `source: "server_out"`: `res_info.key_hash` is the tool's id and `res_info.name` its name (the newest one wins). A tool is linked to the interactions whose signature is the evidence's `request_id`.
+Tools have no DID and are not registered by any call. They come from [auth evidence](#post-corev1auth-evidence) with `source: "server_in"` or `"server_out"`: `res_info.key_hash` is the tool's id and `res_info.name` its name (the newest one wins). A tool is linked to the interactions whose signature is the evidence's `request_id`.
 
 `totalInteractions` counts each request once; the paged `interactions` list can hold more, because it returns every stored copy.
 
@@ -2335,7 +2354,7 @@ Approving adds the agent to the requester's access list.
 
 ## 18. Policies
 
-Uploaded files must be `.md` or `.txt`, at most 1 MB.
+Uploaded files must be `.md` or `.txt`, at most 10 MB.
 
 ### POST /dashboard/v1/upload-user-policy
 

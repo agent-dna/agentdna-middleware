@@ -173,3 +173,22 @@ func TestAuthEvidenceInputNewFields(t *testing.T) {
 		t.Errorf("bare record: res name=%q key_hash=%q checks=%v", bare.resName(), bare.resKeyHash(), bare.Checks)
 	}
 }
+
+// The PR #93 fields, filled and empty, from the SDK's JSON to the API's.
+func TestAuthEvidenceTokenFacts(t *testing.T) {
+	for in, want := range map[string]string{
+		`{"status_code":401,"sealed_credential_id":"s","audience":["a"],"expires_at":1797840176,"scopes":[],"roles":["r"]}`: `{"statusCode":401,"sealedCredentialID":"s","audience":["a"],"expiresAt":"2026-12-21T08:02:56Z","scopes":[],"roles":["r"]}`,
+		`{"status_code":null,"sealed_credential_id":"","audience":null,"expires_at":null,"scopes":null,"roles":null}`:       `{"statusCode":null,"sealedCredentialID":null,"audience":null,"expiresAt":null,"scopes":null,"roles":null}`,
+		`{"expires_at":99999999999999999999999}`: `{"statusCode":null,"sealedCredentialID":null,"audience":null,"expiresAt":null,"scopes":null,"roles":null}`,
+	} {
+		var got authEvidenceInput
+		if err := json.Unmarshal([]byte(in), &got); err != nil {
+			t.Fatalf("%s: %v", in, err)
+		}
+		b, err := json.Marshal(tokenFacts(&db.AuthEvidenceRecord{StatusCode: got.StatusCode, SealedCredentialID: got.SealedCredentialID,
+			Audience: got.Audience, ExpiresAt: got.expiresAt(), Scopes: got.Scopes, Roles: got.Roles}))
+		if err != nil || string(b) != want {
+			t.Errorf("%s\ngot  %s %v\nwant %s", in, b, err, want)
+		}
+	}
+}

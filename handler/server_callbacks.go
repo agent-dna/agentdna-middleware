@@ -22,14 +22,14 @@ func (h *Handler) userFromAPIKey(c *gin.Context) (*userFromAPIKeyResult, bool) {
 		c.JSON(http.StatusUnauthorized, Response{Status: false, Message: "X-API-Key header is required"})
 		return nil, false
 	}
-	log.Printf("[userFromAPIKey] looking up api_key=%q path=%s", apiKey, c.Request.URL.Path)
+	log.Printf("[userFromAPIKey] looking up caller path=%s", c.Request.URL.Path)
 	user, err := h.db.GetOrgUserByAPIKey(apiKey)
 	if err != nil {
-		log.Printf("[userFromAPIKey] no user found for api_key=%q path=%s err=%v", apiKey, c.Request.URL.Path, err)
+		log.Printf("[userFromAPIKey] no user found for the given api key path=%s err=%v", c.Request.URL.Path, err)
 		c.JSON(http.StatusUnauthorized, Response{Status: false, Message: "invalid API key"})
 		return nil, false
 	}
-	log.Printf("[userFromAPIKey] resolved api_key=%q -> did=%q email=%q name=%q org_id=%q", apiKey, user.DID, user.Email, user.Name, user.OrganizationID)
+	log.Printf("[userFromAPIKey] resolved did=%q email=%q name=%q org_id=%q", user.DID, user.Email, user.Name, user.OrganizationID)
 	return &userFromAPIKeyResult{
 		APIKey: apiKey,
 		OrgID:  user.OrganizationID,
@@ -162,7 +162,7 @@ func (h *Handler) CoreDIDByEmail(c *gin.Context) {
 // Header: X-API-Key: <api_key>
 // Body:   multipart/form-data — agent_name, agent_id, policy (file)
 func (h *Handler) CoreRegisterAgent(c *gin.Context) {
-	log.Printf("[CoreRegisterAgent] request received api_key=%q", c.GetHeader("X-API-Key"))
+	log.Printf("[CoreRegisterAgent] request received")
 
 	user, ok := h.userFromAPIKey(c)
 	if !ok {

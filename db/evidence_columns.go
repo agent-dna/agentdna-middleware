@@ -133,6 +133,14 @@ func addAuthEvidenceColumns(conn *sql.DB) error {
 		{"checks", "JSONB NOT NULL DEFAULT '[]'"},
 		{"res_name", "TEXT NOT NULL DEFAULT ''"},
 		{"res_key_hash", "TEXT NOT NULL DEFAULT ''"},
+		// NULL in any of these means the observer could not tell, never "none"
+		// or "no limits". The last four are the token's own unverified claims.
+		{"status_code", "INTEGER"},
+		{"sealed_credential_id", "TEXT"},
+		{"audience", "TEXT[]"},
+		{"expires_at", "TIMESTAMPTZ"},
+		{"scopes", "TEXT[]"},
+		{"roles", "TEXT[]"},
 	},
 		// CREATE INDEX locks the table too, so it is only made with the columns.
 		`CREATE INDEX IF NOT EXISTS idx_auth_evidence_intent ON auth_evidence (intent_id) WHERE intent_id <> ''`,

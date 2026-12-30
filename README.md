@@ -64,7 +64,7 @@ curl -s -X POST http://localhost:9000/create-admin \
 | `SESSION_COOKIE_SECURE` | No | `true` (default); set `false` only for plain-http local development |
 | `SESSION_COOKIE_DOMAIN` | No | Optional cookie `Domain` attribute |
 | `AGENT_SERVICE_URL` | No | Base URL of the agent microservice |
-| `ADMIN_SERVICE_URL` | Yes for admin features | Base URL of the admin server |
+| `ADMIN_SERVICE_URL` | Yes for admin features and gateway registration | Base URL of the admin server |
 | `SERVICE_API_KEY` | Yes, once the admin server requires it | Shared secret sent as `X-Service-Key` on every admin server call. Must equal the admin server's `SERVICE_API_KEY` (64 characters or more). Never put it in dashboard code. |
 | `ADMIN_SERVICE_KEY` | Yes for the AgentDNA gateway | Secret shared with the AgentDNA gateway, which sends it as `X-Admin-Service-Key` to `POST /core/v1/register-admin-service` and `POST /core/v1/admin/safelist`. Use a different value from `SERVICE_API_KEY`. Unset: the first answers `503`, the second accepts only `X-API-Key`. |
 | `CREATE_AGENT_ENDPOINT` | No | Base URL for the create-agent endpoint, e.g. `http://localhost:8001/` |
@@ -128,7 +128,7 @@ Tables are auto-created on startup with `CREATE TABLE IF NOT EXISTS`. New column
 | `new_interactions` | `interaction_id` | Individual hops extracted from intent chains |
 | `new_intents` | `intent_id` | Intent sessions (one intent = one chain NFT) |
 | `new_tools` | `key_hash` | Tools (MCP servers, gateways) called by agents, taken from auth evidence |
-| `admin_services` | `did` | Services registered by `POST /core/v1/register-admin-service` (the AgentDNA gateway) |
+| `admin_services` | `did` | Services registered by `POST /core/v1/register-admin-service` (the AgentDNA gateway), with their `type` (default `admin:gateway`) |
 | `new_requests` | `request_id` | Agent deployment and agent-access workflow requests |
 
 ### Schemas
@@ -220,7 +220,7 @@ last_interacted_at TIMESTAMPTZ,
 agents_list        TEXT[]              -- DIDs of the agents that called it
 ```
 
-> Tools have no DID and are not registered by any endpoint. Auth evidence with `source = 'server_out'` adds them, and `new_interactions.tool_keys` links each interaction to its tools (evidence `request_id` = interaction `signature`).
+> Tools have no DID and are not registered by any endpoint. Auth evidence with `source` `server_in` or `server_out` and a `res_info` adds them, and `new_interactions.tool_keys` links each interaction to its tools (evidence `request_id` = interaction `signature`).
 
 #### `new_requests`
 ```sql
@@ -462,7 +462,7 @@ Not yet implemented.
 ### Policy Upload / Retrieval
 
 #### `POST /upload-user-policy`
-Uploads a `.md` or `.txt` file (max 1 MB) as the logged-in user's policy.
+Uploads a `.md` or `.txt` file (max 10 MB) as the logged-in user's policy.
 
 **Form data:** `file=<file>`
 

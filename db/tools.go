@@ -24,9 +24,10 @@ import (
 // Apps are something else: the destinations tools call (see "Resources" in
 // db.go).
 
-// toolEvidenceSource is the evidence source that names a tool: what a server
-// sent when it called a destination.
-const toolEvidenceSource = "server_out"
+// toolEvidenceSources are the evidence sources that name a tool: what a server
+// received, and what it sent when it called a destination. SDKs before the
+// sealed credential fields named the tool only on server_out.
+var toolEvidenceSources = []string{"server_in", "server_out"}
 
 // ToolRecord is a new_tools row. Requests are counted once each, by signature
 // (see "Counting" in hopid.go).
@@ -133,12 +134,12 @@ func (d *DB) SyncTools(signatures []string) error {
 		INSERT INTO new_tools AS t (key_hash, name, organization_id)
 		SELECT DISTINCT ON (res_key_hash) res_key_hash, res_name, COALESCE(organization_id, '')
 		FROM auth_evidence
-		WHERE request_id = ANY($1) AND source = $2 AND res_key_hash <> ''
+		WHERE request_id = ANY($1) AND source = ANY($2) AND res_key_hash <> ''
 		ORDER BY res_key_hash, res_name = '', observed_at DESC
 		ON CONFLICT (key_hash) DO UPDATE
 			SET name = COALESCE(NULLIF(EXCLUDED.name, ''), t.name)
 		RETURNING key_hash`,
-		sigs, toolEvidenceSource)
+		sigs, pq.Array(toolEvidenceSources))
 	if err != nil {
 		return fmt.Errorf("register tools: %w", err)
 	}
@@ -175,12 +176,12 @@ func (d *DB) linkTools(sigs any) error {
 		FROM (
 			SELECT request_id, organization_id, ARRAY_AGG(DISTINCT res_key_hash ORDER BY res_key_hash) AS keys
 			FROM auth_evidence
-			WHERE request_id = ANY($1) AND request_id <> '' AND source = $2 AND res_key_hash <> ''
+			WHERE request_id = ANY($1) AND request_id <> '' AND source = ANY($2) AND res_key_hash <> ''
 			GROUP BY request_id, organization_id
 		) e
 		WHERE i.signature = e.request_id AND i.organization_id = e.organization_id
 		  AND i.tool_keys <> e.keys`,
-		sigs, toolEvidenceSource); err != nil {
+		sigs, pq.Array(toolEvidenceSources)); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -238,10 +239,12 @@ func (d *DB) refreshTools(keys []string) error {
 	return tx.Commit()
 }
 
-// backfillTools fills an empty new_tools from the evidence already stored.
+// backfillTools fills an empty new_tools from the server_out evidence already
+// stored. Requests that named a tool only on server_in are left out on purpose:
+// those count from the evidence that arrives, not from old records.
 func (d *DB) backfillTools() error {
 	rows, err := d.conn.Query(`
-		SELECT DISTINCT request_id FROM auth_evidence WHERE source = $1 AND res_key_hash <> ''`, toolEvidenceSource)
+		SELECT DISTINCT request_id FROM auth_evidence WHERE source = 'server_out' AND res_key_hash <> ''`)
 	if err != nil {
 		return err
 	}

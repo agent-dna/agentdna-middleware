@@ -12,7 +12,7 @@ import (
 
 // Needs a disposable Postgres: TEST_DATABASE_URL=postgres://... go test ./test/
 //
-// A tool is registered from server_out evidence, whichever of the evidence and
+// A tool is registered from server_in or server_out evidence, whichever of the evidence and
 // the signed chain arrives first. /tool-info's header counts each request once;
 // its interactions tab lists every stored copy (see "Counting" in hopid.go).
 func TestToolsFromEvidence(t *testing.T) {
@@ -72,14 +72,16 @@ func TestToolsFromEvidence(t *testing.T) {
 	exec(`INSERT INTO new_agents (did, name, organization_id, nft_id) VALUES ('tetest-agent', 'Agent', $1, '')`, org)
 	exec(`INSERT INTO threats (id, intent_id, interaction_id, threat_code) VALUES ('tetest-th', 'tetest-i2', 'b', 2001)`)
 
-	// Incoming evidence names no tool.
-	evidence("tetest-s1", "server_in", "Gateway", key, 0)
+	// The agent's own evidence never names a tool.
+	evidence("tetest-s1", "client_out", "Gateway", key, 0)
 	sync("tetest-s1")
 	if _, err := d.GetTool(key, org); err == nil {
-		t.Fatal("server_in evidence registered a tool")
+		t.Fatal("client_out evidence registered a tool")
 	}
 
 	// Evidence first: registered with nothing counted, then the chain lands.
+	// Named on both sides of the server, the request still counts once.
+	evidence("tetest-s1", "server_in", "Gateway", key, 0)
 	evidence("tetest-s1", "server_out", "Gateway", key, 0)
 	sync("tetest-s1")
 	if r := tool(); r.Name != "Gateway" || r.TotalInteractions != 0 || r.LastInteractedAt != nil || r.Score() != 100 {
@@ -96,7 +98,7 @@ func TestToolsFromEvidence(t *testing.T) {
 	hop("tetest-i2-1.2", "tetest-i2", org, "tetest-s3", 3, 1, "")
 	hop("tetest-i2-1.3", "tetest-i2", org, "tetest-s4", 4, 0, "") // no evidence: not the tool's
 	sync("tetest-s2", "tetest-s3", "tetest-s4")
-	evidence("tetest-s2", "server_out", "Gateway v2", key, 2)
+	evidence("tetest-s2", "server_in", "Gateway v2", key, 2) // named only on server_in
 	evidence("tetest-s3", "server_out", "Gateway v2", key, 3)
 
 	last := base.Add(3 * time.Minute)

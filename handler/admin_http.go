@@ -26,6 +26,10 @@ var errServiceKeyRejected = errors.New("admin server refused this server's servi
 // request waits, so a hung admin server can't hang the request.
 var adminHTTP = newAdminClient(10 * time.Second)
 
+// adminRegisterHTTP is used to register admin services: the caller is the
+// gateway, not a person waiting on a page, so it gets longer.
+var adminRegisterHTTP = newAdminClient(60 * time.Second)
+
 // adminSlowHTTP has no timeout: creating agents and admins waits on the chain.
 var adminSlowHTTP = newAdminClient(0)
 

@@ -1,0 +1,141 @@
+name: Deploy
+
+# A merged PR is a push to its base branch:
+#   dev     -> the dev VM (password login)
+#   main    -> the test-prod VM (key login)
+#
+# The tests run first; if they fail, nothing is copied.
+#
+# Copies the source only; it does not build or restart the service. Files
+# on the VM that are not in the repo are deleted, except its env files
+# (.env, .env.dev, .env.test-prod), *.db files, txnsim-out and the built
+# binaries (agentdna-middleware, agentdna-ratelimit-auth).
+#
+# Secrets, prefixed DEV_ for dev and TEST_PROD_ for test-prod:
+#   *_VM_HOST         the VM's address
+#   *_VM_USER         the user to log in as
+#   *_VM_PATH         the directory to copy the source into; created if
+#                     missing, so the user must be allowed to create it.
+#                     Use a directory that holds only this repo.
+#   *_VM_KNOWN_HOSTS  the VM's host key: the output of `ssh-keyscan <host>`
+#   DEV_VM_PASSWORD         dev only: the user's password
+#   TEST_PROD_VM_SSH_KEY    test-prod only: the private key, whole
+
+on:
+  push:
+    branches: [dev, v1]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      # -p 1: the packages share one database.
+      - run: go test -p 1 ./...
+        env:
+          TEST_DATABASE_URL: postgres://test:test@localhost:5432/test?sslmode=disable
+
+  deploy-dev:
+    needs: test
+    if: github.ref_name == 'dev'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: dev
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Trust the VM's host key
+        env:
+          VM_KNOWN_HOSTS: ${{ secrets.DEV_VM_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$VM_KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+      - name: Install sshpass
+        run: sudo apt-get update && sudo apt-get install -y sshpass
+
+      - name: Copy the source to the VM
+        env:
+          VM_HOST: ${{ secrets.DEV_VM_HOST }}
+          VM_USER: ${{ secrets.DEV_VM_USER }}
+          VM_PATH: ${{ secrets.DEV_VM_PATH }}
+          SSHPASS: ${{ secrets.DEV_VM_PASSWORD }}
+        run: |
+          # An empty path would make rsync --delete run on the VM's root.
+          : "${VM_HOST:?secret is not set}" "${VM_USER:?secret is not set}" "${VM_PATH:?secret is not set}"
+          sshpass -e ssh -o StrictHostKeyChecking=yes "$VM_USER@$VM_HOST" \
+            "mkdir -p -- $(printf '%q' "$VM_PATH")"
+          sshpass -e rsync -az --delete \
+            --exclude .git/ --exclude .github/ \
+            --include .env.sample --exclude .env --exclude '.env.*' \
+            --exclude '*.db*' --exclude /txnsim-out/ \
+            --exclude /agentdna-middleware --exclude /agentdna-ratelimit-auth \
+            -e "ssh -o StrictHostKeyChecking=yes" \
+            ./ "$VM_USER@$VM_HOST:$VM_PATH/"
+
+  deploy-test-prod:
+    needs: test
+    if: github.ref_name == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: test-prod
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Trust the VM's host key, and load the deploy key
+        env:
+          VM_KNOWN_HOSTS: ${{ secrets.TEST_PROD_VM_KNOWN_HOSTS }}
+          VM_SSH_KEY: ${{ secrets.TEST_PROD_VM_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$VM_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          printf '%s\n' "$VM_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+      - name: Copy the source to the VM
+        env:
+          VM_HOST: ${{ secrets.TEST_PROD_VM_HOST }}
+          VM_USER: ${{ secrets.TEST_PROD_VM_USER }}
+          VM_PATH: ${{ secrets.TEST_PROD_VM_PATH }}
+        run: |
+          # An empty path would make rsync --delete run on the VM's root.
+          : "${VM_HOST:?secret is not set}" "${VM_USER:?secret is not set}" "${VM_PATH:?secret is not set}"
+          ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes "$VM_USER@$VM_HOST" \
+            "mkdir -p -- $(printf '%q' "$VM_PATH")"
+          rsync -az --delete \
+            --exclude .git/ --exclude .github/ \
+            --include .env.sample --exclude .env --exclude '.env.*' \
+            --exclude '*.db*' --exclude /txnsim-out/ \
+            --exclude /agentdna-middleware --exclude /agentdna-ratelimit-auth \
+            -e "ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" \
+            ./ "$VM_USER@$VM_HOST:$VM_PATH/"
