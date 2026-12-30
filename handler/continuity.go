@@ -29,6 +29,10 @@ const (
 // a credential that is meant to be different.
 const SourceServerOut = "server_out"
 
+// authMethodSealed: only a sealed credential was presented, so the record's
+// credential_id is the sealed credential's fingerprint.
+const authMethodSealed = "sealed"
+
 // HopEvidence is what was observed about one interaction's authentication.
 //
 // The top-level fields are the credential this hop arrived with. BackendCalls
@@ -94,6 +98,33 @@ type hopRef struct {
 	branchNo int
 }
 
+// sealedCredentialID is the fingerprint of the sealed credential a record saw,
+// "" when it saw none.
+func sealedCredentialID(r *db.AuthEvidenceRecord) string {
+	if r.AuthMethod == authMethodSealed {
+		return r.CredentialID
+	}
+	return r.SealedCredentialID
+}
+
+// compareCredentials reports whether two records saw the same credential.
+//
+// The agent records the person's credential and, beside it, the sealed one it
+// sent; the gateway sees only the sealed one. So when either record is sealed,
+// the sealed credentials are compared. SDKs before 0.8.0b2 don't record the
+// sealed one: then the two are not comparable.
+func compareCredentials(first, second *db.AuthEvidenceRecord) (same, comparable bool) {
+	if first.AuthMethod != authMethodSealed && second.AuthMethod != authMethodSealed {
+		return first.CredentialID == second.CredentialID, true
+	}
+	for _, r := range []*db.AuthEvidenceRecord{first, second} {
+		if r.CredentialID != "" && sealedCredentialID(r) == "" {
+			return false, false
+		}
+	}
+	return sealedCredentialID(first) == sealedCredentialID(second), true
+}
+
 // evidenceForHop collapses every record for one request into a single view.
 //
 // Only the points that watched this request arrive are compared. server_out is
@@ -154,13 +185,16 @@ func evidenceForHop(records []*db.AuthEvidenceRecord) HopEvidence {
 	// Fingerprints made with different keys are not comparable. A key change,
 	// or one misconfigured observation point, must not render as a wall of
 	// disagreements that never happened.
-	sameKey, sameCredential := true, true
+	sameKey, sameCredential, allComparable := true, true, true
 	first := onWire[0]
 	for _, r := range onWire[1:] {
 		if r.KeyVersion != first.KeyVersion {
 			sameKey = false
 		}
-		if r.CredentialID != first.CredentialID {
+		same, comparable := compareCredentials(first, r)
+		if !comparable {
+			allComparable = false
+		} else if !same {
 			sameCredential = false
 		}
 	}
@@ -168,10 +202,12 @@ func evidenceForHop(records []*db.AuthEvidenceRecord) HopEvidence {
 	switch {
 	case !sameKey:
 		view.Status = EvidenceObserved
-	case sameCredential:
-		view.Status = EvidenceConfirmed
-	default:
+	case !sameCredential:
 		view.Status = EvidenceMismatch
+	case !allComparable:
+		view.Status = EvidenceObserved
+	default:
+		view.Status = EvidenceConfirmed
 	}
 	return view
 }

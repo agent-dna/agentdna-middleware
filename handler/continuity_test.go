@@ -314,6 +314,35 @@ func TestBothEndsDisagreeWhenTheCredentialChangedInFlight(t *testing.T) {
 	}
 }
 
+// The agent records the person's credential with the sealed one beside it, and
+// the gateway sees only the sealed one, so the sealed ones are compared.
+func TestSealedCredentialsAreCompared(t *testing.T) {
+	arrived := db.AuthEvidenceRecord{Source: "server_in", AuthMethod: "sealed", CredentialID: "sealed-A", SealedCredentialID: "sealed-A", KeyVersion: "v1"}
+
+	for name, test := range map[string]struct {
+		sent db.AuthEvidenceRecord
+		want string
+	}{
+		"same sealed credential":      {db.AuthEvidenceRecord{AuthMethod: "bearer_jwt", CredentialID: "cred-user", SealedCredentialID: "sealed-A"}, EvidenceConfirmed},
+		"another sealed credential":   {db.AuthEvidenceRecord{AuthMethod: "bearer_jwt", CredentialID: "cred-user", SealedCredentialID: "sealed-B"}, EvidenceMismatch},
+		"sealed credential passed on": {db.AuthEvidenceRecord{AuthMethod: "sealed", CredentialID: "sealed-A"}, EvidenceConfirmed},
+		"nothing was sent":            {db.AuthEvidenceRecord{AuthMethod: "none"}, EvidenceMismatch},
+		"SDK before 0.8.0b2":          {db.AuthEvidenceRecord{AuthMethod: "bearer_jwt", CredentialID: "cred-user"}, EvidenceObserved},
+	} {
+		sent, received := test.sent, arrived
+		sent.Source, sent.KeyVersion = "client_out", "v1"
+
+		got := evidenceForHop([]*db.AuthEvidenceRecord{&received, &sent})
+
+		if got.Status != test.want {
+			t.Errorf("%s: want %q, got %q", name, test.want, got.Status)
+		}
+		if got.CredentialID != test.sent.CredentialID {
+			t.Errorf("%s: the hop should show the credential the agent sent, got %q", name, got.CredentialID)
+		}
+	}
+}
+
 // The query does not order its rows, so the hop must not be described by
 // whichever record happened to come back first.
 func TestTheHopIsDescribedByAWireRecordWhateverTheOrder(t *testing.T) {
