@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ func allScenarios() []Scenario {
 		{"H07", "happy", "OK codes are not threats; non-guard code 4001 is", scThreatCodes},
 		{"H08", "happy", "forks of one intent are stored as one list + exact replay", scForkLifecycle},
 		{"H09", "happy", "fan-in DAG (parallel agents converge)", scFanIn},
+		{"H10", "happy", "CBAC allow is not a threat and shows its reason", scCBACAllow},
 
 		{"E01", "edge", "agent_nft validation and parentNFTId fallback", scAgentValidation},
 		{"E02", "edge", "CBAC lookup fallbacks (404, bad JSON, success=false, empty)", scCBACFallbacks},
@@ -402,7 +404,7 @@ func scThreatCBACReason(t *T) {
 	U, A := t.h.user.DID, t.Actor("agent-a")
 	b := t.Builder("main")
 	hash := "cbac-ok-" + t.h.tag
-	a := b.Next(b.Root(U), A, Code(3202), Payload(hash))
+	a := b.Next(b.Root(U), A, Code(3103), Payload(hash))
 	nft := t.NFT("intent")
 	t.intent(nft, U, b.Next(a, t.h.toolDID), "", "ok")
 
@@ -414,6 +416,28 @@ func scThreatCBACReason(t *T) {
 		if r.Threat && r.Message == hash {
 			t.Warnf("the interaction's message is the CBAC hash %q, so the dashboard shows a hash instead of readable text for this hop", hash)
 		}
+	}
+}
+
+func scCBACAllow(t *T) {
+	U := t.h.user.DID
+	b := t.Builder("main")
+	a := b.Next(b.Root(U), t.Actor("a"), Code(3301), Payload("cbac-ok-"+t.h.tag))
+	bb := b.Next(a, t.Actor("b"), Code(3302), Payload("cbac-404-"+t.h.tag))
+	nft := t.NFT("intent")
+	t.intent(nft, U, b.Next(bb, t.h.toolDID), "", "ok")
+
+	t.Equal("threat rows", len(t.threats(nft)), 0)
+	var messages []string
+	for _, r := range t.rows(nft) {
+		t.Check(!r.Threat, "allowed hop %q is marked as a threat", r.Message)
+		messages = append(messages, r.Message)
+	}
+	for _, want := range []string{cbacReason, t.h.threatTitles[3302]} {
+		t.Check(want != "" && slices.Contains(messages, want), "no hop shows %q: %q", want, messages)
+	}
+	if in := t.intentRow(nft); in != nil {
+		t.Equal("intent threat_detected", in.Threat, false)
 	}
 }
 
@@ -521,10 +545,10 @@ func scAgentValidation(t *T) {
 func scCBACFallbacks(t *T) {
 	U := t.h.user.DID
 	b := t.Builder("main")
-	a := b.Next(b.Root(U), t.Actor("a"), Code(3303), Payload("cbac-404-"+t.h.tag))
+	a := b.Next(b.Root(U), t.Actor("a"), Code(3205), Payload("cbac-404-"+t.h.tag))
 	bb := b.Next(a, t.Actor("b"), Code(3101), Payload("cbac-bad-"+t.h.tag))
 	c := b.Next(bb, t.Actor("c"), Code(3001), Payload(nil))
-	d := b.Next(c, t.Actor("d"), Code(3405), Payload("cbac-false-"+t.h.tag))
+	d := b.Next(c, t.Actor("d"), Code(3401), Payload("cbac-false-"+t.h.tag))
 	n := t.NFT("intent")
 	t.intent(n, U, b.Next(d, t.h.toolDID), "", "ok")
 
@@ -532,7 +556,7 @@ func scCBACFallbacks(t *T) {
 	for _, th := range t.threats(n) {
 		got[th.Code] = th.Message
 	}
-	for _, code := range []int{3303, 3101, 3001, 3405} {
+	for _, code := range []int{3205, 3101, 3001, 3401} {
 		want := t.h.threatTitles[code]
 		t.Check(want != "", "threat_codes has no title for %d", code)
 		t.Equal(fmt.Sprintf("code %d falls back to the seeded title", code), got[code], want)
