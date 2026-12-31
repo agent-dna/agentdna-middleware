@@ -836,7 +836,7 @@ type HomeReport = {
     previousTotal: number
     byCheck: {                   // adds up to total
       grade: CheckCount          // codes 2000-2999
-      cbac: CheckCount           // 3000-3999, 9100-9199
+      cbac: CheckCount           // 3000-3999, 9000-9199
       safe: CheckCount           // 1001
       other: CheckCount          // the rest
     }

@@ -97,9 +97,9 @@ func seedObsEmail(t *testing.T, raw *sql.DB) {
 	exec(`INSERT INTO new_admins (did, organization_id, api_key, email) VALUES ('oe-admin-row', $1, 'oe-admin-row-key', $2)`, oeOrg, oeAdmin)
 	exec(`INSERT INTO new_agents (did, name, organization_id) VALUES ($1, 'X', $4), ($2, 'Y', $4), ($3, 'Z', $4)`, oeAgentX, oeAgentY, oeAgentZ, oeOrg)
 	exec(`INSERT INTO new_tools (key_hash, name, organization_id) VALUES ($1, 'App 1', $3), ($2, 'App 2', $3)`, oeApp1, oeApp2, oeOrg)
-	exec(`INSERT INTO threat_codes (code, title) VALUES (1001, 'flagged'), (3401, 'elevated') ON CONFLICT (code) DO NOTHING`)
+	exec(`INSERT INTO threat_codes (code, title) VALUES (1001, 'flagged'), (9103, 'elevated') ON CONFLICT (code) DO NOTHING`)
 	exec(`INSERT INTO threats (id, intent_id, interaction_id, threat_code) VALUES
-		('oe-threat-flag', 'oe-i-n2', 'oe-block', 1001), ('oe-threat-elev', 'oe-i-n2', 'oe-block', 3401)`)
+		('oe-threat-flag', 'oe-i-n2', 'oe-block', 1001), ('oe-threat-elev', 'oe-i-n2', 'oe-block', 9103)`)
 
 	hops := []struct {
 		intent, from, to string

@@ -74,7 +74,7 @@ func TestParseCredentialMaxAge(t *testing.T) {
 }
 
 func TestIsTxnThreatCode(t *testing.T) {
-	for code, want := range map[int]bool{0: false, 1000: false, 1001: true, 3303: true, 5100: false, 5101: false, 5199: false, 5200: true, 9104: true} {
+	for code, want := range map[int]bool{0: false, 1000: false, 1001: true, 3205: true, 3301: false, 3302: false, 3401: true, 3303: true, 5100: false, 5101: false, 5199: false, 5200: true, 9001: true, 9104: true} {
 		if got := isTxnThreatCode(code); got != want {
 			t.Errorf("isTxnThreatCode(%d) = %v, want %v", code, got, want)
 		}
