@@ -18,19 +18,24 @@ import (
 )
 
 // obsFlaggedCodes / obsElevatedCodes classify a hop's threat code into the
-// Observability page's outcome buckets. Codes not listed here (including the
-// "Allow" tier-check codes 3201/3302/3404/3406, which are stored as
-// threat=1 rows by a pre-existing flagging bug) fall through to "allowed".
+// Observability page's outcome buckets. CBAC denies are flagged; a CBAC or guard
+// failure is elevated. Codes not listed here fall through to "allowed",
+// including the CBAC allow codes 3301/3302 and the retired 3201/3404/3406,
+// which older rows store with threat=1.
 var obsFlaggedCodes = map[int]bool{
 	1001: true,
 	2001: true, 2002: true, 2003: true,
 	3001: true, 3002: true, 3003: true, 3004: true, 3005: true,
-	3101: true, 3202: true, 3301: true, 3303: true, 3403: true, 3407: true,
+	3006: true, 3007: true, 3008: true, 3009: true, 3010: true, 3011: true, 3012: true,
+	3101: true, 3102: true, 3103: true, 3105: true,
+	3204: true, 3205: true,
+	3401: true,
+	3202: true, 3303: true, 3403: true, 3407: true, // retired
 }
 
 var obsElevatedCodes = map[int]bool{
-	3401: true, 3402: true, 3405: true, 3408: true, 3409: true,
-	9101: true, 9102: true, 9103: true, 9104: true,
+	3402: true, 3405: true, 3408: true, 3409: true, // retired
+	9001: true, 9101: true, 9102: true, 9103: true, 9104: true,
 }
 
 var obsOutcomeRank = map[string]int{"allowed": 0, "elevated": 1, "flagged": 2}

@@ -44,10 +44,10 @@ func isWeakAuth(method string) bool {
 }
 
 // isTxnThreatCode reports whether an envelope's code marks a threat. 0 and
-// 1000 are success; 51xx are warnings the middleware computes itself, so an
+// 1000 are success, as are the CBAC allow codes; 51xx are warnings the middleware computes itself, so an
 // envelope carrying one is ignored rather than recorded twice.
 func isTxnThreatCode(code int) bool {
-	if code == 0 || code == 1000 {
+	if code == 0 || code == 1000 || cbacAllowCodes[code] {
 		return false
 	}
 	return code < warningCodeMin || code > warningCodeMax

@@ -90,7 +90,7 @@ func (c *homeChecks) add(code, n int) {
 		c.Safe += n
 	case code >= 2000 && code <= 2999:
 		c.Grade += n
-	case code >= 3000 && code <= 3999, code >= 9100 && code <= 9199:
+	case code >= 3000 && code <= 3999, code >= 9000 && code <= 9199:
 		c.Cbac += n
 	default: // including 0, an incident stored without a code
 		c.Other += n

@@ -58,7 +58,7 @@ func TestHomeChecks(t *testing.T) {
 		1001: {Safe: 1}, 1002: {Other: 1}, 0: {Other: 1}, 403: {Other: 1},
 		1999: {Other: 1}, 2000: {Grade: 1}, 2999: {Grade: 1},
 		3000: {Cbac: 1}, 3999: {Cbac: 1}, 4000: {Other: 1}, 5001: {Other: 1},
-		9099: {Other: 1}, 9100: {Cbac: 1}, 9199: {Cbac: 1}, 9200: {Other: 1},
+		8999: {Other: 1}, 9000: {Cbac: 1}, 9001: {Cbac: 1}, 9100: {Cbac: 1}, 9199: {Cbac: 1}, 9200: {Other: 1},
 	} {
 		var got homeChecks
 		if got.add(code, 1); got != want {

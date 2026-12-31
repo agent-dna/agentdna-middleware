@@ -795,7 +795,8 @@ func (h *Handler) handleIntentWorkflow(nftInfo NFTInfo, data *intentWorkflowData
 		blockID := fmt.Sprintf("%s-block-%s", intentID, blockIDSuffix)
 
 		// If this envelope signals a threat, resolve the message and store it.
-		if threat {
+		// An allowed CBAC call needs its message resolved too, but is no threat.
+		if threat || cbacGuardCodes[env.Code] {
 			var threatMsg string
 			if cbacGuardCodes[env.Code] {
 				// Guard/CBAC codes — the envelope's payload (msg, above) carries the
@@ -830,6 +831,9 @@ func (h *Handler) handleIntentWorkflow(nftInfo NFTInfo, data *intentWorkflowData
 					threatMsg = fmt.Sprintf("Threat code %d", env.Code)
 				}
 				guardMessageBySig[env.Signature] = threatMsg
+			}
+			if !threat {
+				continue
 			}
 			// The DAG can legitimately contain two distinct envelope objects that
 			// carry the same hash (e.g. the same signed message reachable via two
@@ -4368,31 +4372,30 @@ func (h *Handler) ThreatByID(c *gin.Context) {
 	c.JSON(http.StatusOK, Response{Status: true, Data: data})
 }
 
-// cbacGuardCodes are the guard/CBAC pipeline codes whose seeded threat_codes
-// title is only a generic fallback — the cbac-decisions service holds the
-// specific reason for these, so fetchCbacDecisionReason is preferred for them.
+// cbacGuardCodes are the CBAC service's decision codes. Their error_code.json
+// title is only a generic fallback: the cbac-decisions service holds the
+// specific reason, so fetchCbacDecisionReason is preferred for them. The
+// guard's own 91xx codes carry their message in the envelope instead.
 var cbacGuardCodes = map[int]bool{
-	3001: true, // Guard: Intended Action Empty
-	3002: true, // Guard: Policy Lookup Failed
-	3003: true, // Guard: No Policy Available
-	3004: true, // Guard: Policy Index Failed
-	3005: true, // Guard: Policy No Content
-	3101: true, // Check 1: Drift Deny
-	3201: true, // Tier 1: Gap Allow
-	3202: true, // Tier 1: Gap Deny
-	3301: true, // Tier 2: No Allowed Chunks
-	3302: true, // Tier 2: Entailment Allow
-	3303: true, // Tier 2: Contradiction Deny
-	3401: true, // Tier 3: No Backend
-	3402: true, // Tier 3: LLM Error
-	3403: true, // Tier 3: LLM Keyword Deny
-	3404: true, // Tier 3: LLM Keyword Allow
-	3405: true, // Tier 3: LLM Inconclusive
-	3406: true, // Tier 3: LLM Allow
-	3407: true, // Tier 3: LLM Deny
-	3408: true, // Tier 3: LLM Advise
-	3409: true, // Tier 3: LLM Malformed
+	// Intent and mapping.
+	3001: true, 3002: true, 3003: true, 3004: true, 3005: true, 3006: true,
+	3007: true, 3008: true, 3009: true, 3010: true, 3011: true, 3012: true,
+	// Authorization.
+	3101: true, 3102: true, 3103: true, 3105: true,
+	// Semantic.
+	3204: true, 3205: true,
+	// Allow, see cbacAllowCodes.
+	3301: true, 3302: true,
+	// Audit, HTTP handler.
+	3401: true, 9001: true,
+	// Retired: the CBAC service no longer sends these.
+	3201: true, 3202: true, 3303: true, 3402: true, 3403: true, 3404: true,
+	3405: true, 3406: true, 3407: true, 3408: true, 3409: true,
 }
+
+// cbacAllowCodes are the CBAC decisions that let the call through, so they
+// are not threats.
+var cbacAllowCodes = map[int]bool{3301: true, 3302: true}
 
 // fetchCbacDecisionReason calls the cbac-decisions service for the given envelope hash
 // and returns the "reason" field from the response. Returns empty string on any error.
