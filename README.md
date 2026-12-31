@@ -347,8 +347,8 @@ Paginated interactions for the org (10 per page, newest first).
 }
 ```
 
-#### `GET /intent-list?page=<n>`
-Paginated list of intents for the org (10 per page).
+#### `GET /intent-list?page=<n>&pageSize=<n>`
+Paginated list of intents for the org (10 per page by default, max 100).
 
 ```json
 {
@@ -369,7 +369,7 @@ Paginated list of intents for the org (10 per page).
 #### `GET /agent-metrics?bestPage=<n>&worstPage=<n>`
 Top 5 and bottom 5 agents by interaction volume (independently paginated).
 
-#### `GET /agents-list?page=<n>`
+#### `GET /agents-list?page=<n>&pageSize=<n>`
 ```json
 {
   "status": true,
@@ -388,7 +388,7 @@ Top 5 and bottom 5 agents by interaction volume (independently paginated).
 
 > **Score** = `(1 - threats/interactions) × 100`. Returns `100.0` when no interactions.
 
-#### `GET /users-list?page=<n>`
+#### `GET /users-list?page=<n>&pageSize=<n>`
 ```json
 {
   "status": true,
@@ -442,14 +442,14 @@ Returns `403` if intent is not in the caller's org. Includes all interactions.
 #### `GET /agent-interactions?agentDID=<did>&page=<n>`
 Paginated interactions for a specific agent (10 per page). Returns `403` if not in caller's org.
 
-#### `GET /agent-intents?agentDID=<did>&page=<n>`
-Paginated intents the agent participated in (10 per page). Returns `403` if not in caller's org.
+#### `GET /agent-intents?agentDID=<did>&page=<n>&pageSize=<n>`
+Paginated intents the agent participated in (10 per page by default, max 100). Returns `403` if not in caller's org.
 
 #### `GET /user-intents?page=<n>`
 Paginated intents initiated by the currently logged-in user (10 per page).
 
-#### `GET /tools-list?page=<n>`
-Paginated list of tools seen by the org's agents (10 per page, ordered by interaction volume).
+#### `GET /tools-list?page=<n>&pageSize=<n>`
+Paginated list of tools seen by the org's agents (10 per page by default, max 100, ordered by interaction volume).
 
 #### `GET /tool-info?keyHash=<hash>&interactionsPage=<n>`
 Tool detail + paginated interactions (10 per page). Returns `404` if not found.
@@ -481,8 +481,8 @@ Returns the stored policy for an agent. Returns `403` if not in caller's org.
 
 ### Agent Creation Workflow
 
-#### `GET /agents-creation-requests-list?page=<n>`
-Lists `deploy_agent` requests for the org (10 per page).
+#### `GET /agents-creation-requests-list?page=<n>&pageSize=<n>`
+Lists `deploy_agent` requests for the org (10 per page by default, max 100).
 
 #### `POST /agents-creation-requests-create`
 Creates a new agent deployment request.

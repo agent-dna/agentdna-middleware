@@ -198,7 +198,7 @@ func (d *DB) GetAllRequestsByOrg(orgID string, limit, offset int) ([]*RequestRec
 		       COALESCE(request_info,''), COALESCE(organization_id,''), status, created_at
 		FROM new_requests
 		WHERE organization_id = $1
-		ORDER BY created_at DESC
+		ORDER BY created_at DESC, request_id
 		LIMIT $2 OFFSET $3`,
 		orgID, limit, offset,
 	)
@@ -227,7 +227,7 @@ func (d *DB) GetAllRequestsByUser(creatorDID string, limit, offset int) ([]*Requ
 		       COALESCE(request_info,''), COALESCE(organization_id,''), status, created_at
 		FROM new_requests
 		WHERE creator_did IN (SELECT user_did_set($1))
-		ORDER BY created_at DESC
+		ORDER BY created_at DESC, request_id
 		LIMIT $2 OFFSET $3`,
 		creatorDID, limit, offset,
 	)
@@ -741,7 +741,7 @@ func (d *DB) GetThreatsByUser(ctx context.Context, userDID, orgID string, limit,
 		LEFT JOIN threat_codes tc ON tc.code = t.threat_code
 		LEFT JOIN new_intents nint ON nint.intent_id = ni.intent_id
 		WHERE ni.threat = 1 AND ni.intent_id IN (SELECT intent_id FROM user_intents)
-		ORDER BY ni.time DESC
+		ORDER BY ni.time DESC, ni.interaction_id
 		LIMIT $3 OFFSET $4`,
 		userDID, orgID, limit, offset,
 	)
@@ -873,7 +873,7 @@ func (d *DB) GetThreatsByOrg(orgID string, limit, offset int) ([]*InteractionRec
 		LEFT JOIN threat_codes tc ON tc.code = t.threat_code
 		LEFT JOIN new_intents nint ON nint.intent_id = ni.intent_id
 		WHERE ni.threat = 1
-		ORDER BY ni.time DESC
+		ORDER BY ni.time DESC, ni.interaction_id
 		LIMIT $1 OFFSET $2`,
 		limit, offset,
 	)

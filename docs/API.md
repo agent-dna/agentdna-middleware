@@ -1225,7 +1225,7 @@ Only the interactions that have evidence, branch by branch in chain order.
 
 **Auth:** Session + key
 
-**Query:** `page` (page size 10)
+**Query:** `page`, `pageSize` (default 10, max 100)
 
 **200** `data`
 ```ts
@@ -1536,7 +1536,7 @@ Tool endpoints are org-wide for every caller.
 
 **Auth:** Session + key
 
-**Query:** `page` (page size 10)
+**Query:** `page`, `pageSize` (default 10, max 100)
 
 **200** `data`
 ```ts
@@ -1815,7 +1815,7 @@ Interactions that carry a threat.
 
 **Auth:** Session + key
 
-**Query:** `page` (page size 10)
+**Query:** `page`, `pageSize` (default 10, max 100)
 
 **200** `data`
 ```ts
@@ -2225,7 +2225,7 @@ Requests of every type: the whole org for an admin, the caller's own for a user.
 
 **Auth:** Session + key
 
-**Query:** `page` (page size 10)
+**Query:** `page`, `pageSize` (default 10, max 100)
 
 **200** `data`
 ```ts

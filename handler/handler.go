@@ -1387,11 +1387,7 @@ func (h *Handler) ThreatsList(c *gin.Context) {
 		return
 	}
 
-	const pageSize = 10
-	page := 1
-	if p, err := strconv.Atoi(c.Query("page")); err == nil && p > 0 {
-		page = p
-	}
+	page, pageSize := listPage(c, "page", "pageSize")
 	offset := (page - 1) * pageSize
 
 	isAdmin := c.GetBool(CtxIsAdmin)
@@ -1829,11 +1825,7 @@ func (h *Handler) AgentsList(c *gin.Context) {
 
 	log.Printf("[AgentsList] isAdmin=%v userDID=%q orgID=%q", isAdmin, userDID, orgID)
 
-	const pageSize = 10
-	page := 1
-	if p, err := strconv.Atoi(c.Query("page")); err == nil && p > 0 {
-		page = p
-	}
+	page, pageSize := listPage(c, "page", "pageSize")
 	offset := (page - 1) * pageSize
 
 	var (
@@ -2746,11 +2738,7 @@ func (h *Handler) ToolsList(c *gin.Context) {
 		return
 	}
 
-	const pageSize = 10
-	page := 1
-	if p, err := strconv.Atoi(c.Query("page")); err == nil && p > 0 {
-		page = p
-	}
+	page, pageSize := listPage(c, "page", "pageSize")
 	offset := (page - 1) * pageSize
 
 	total, err := h.db.CountToolsByOrg(orgID)
@@ -3838,11 +3826,7 @@ func (h *Handler) AgentsCreationRequestsList(c *gin.Context) {
 		return
 	}
 
-	const pageSize = 10
-	page := 1
-	if p, err := strconv.Atoi(c.Query("page")); err == nil && p > 0 {
-		page = p
-	}
+	page, pageSize := listPage(c, "page", "pageSize")
 	offset := (page - 1) * pageSize
 
 	var (
