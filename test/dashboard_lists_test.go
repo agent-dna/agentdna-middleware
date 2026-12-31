@@ -250,6 +250,90 @@ func TestListPageSize(t *testing.T) {
 	}
 }
 
+// Rows that tie on the main sort key must still each show up on one page.
+func TestListPageSizeTies(t *testing.T) {
+	e := newObsEmailEnv(t)
+	clean := func() { e.exec(`DELETE FROM new_requests WHERE organization_id = $1`, oeOrg) }
+	clean()
+	t.Cleanup(clean)
+	for i := range 12 {
+		id := fmt.Sprintf("oe-tie-%02d", i)
+		e.addIntent(id, "oe-zed-1", oeBase)
+		e.exec(`INSERT INTO new_agents (did, name, organization_id) VALUES ($1, $1, $2)`, id, oeOrg)
+		e.exec(`INSERT INTO new_tools (key_hash, name, organization_id) VALUES ($1, $1, $2)`, id, oeOrg)
+		e.exec(`INSERT INTO new_requests (request_id, request_type, policy, creator_did, organization_id, status, created_at)
+			VALUES ($1, 'deploy_agent', '', 'oe-zed-1', $2, 'pending', $3)`, id, oeOrg, oeBase)
+	}
+	e.exec(`UPDATE new_interactions SET threat = 1, time = $1 WHERE intent_id LIKE 'oe-tie-%'`, oeBase)
+
+	type client struct {
+		name string
+		*http.Client
+	}
+	admin, zed := client{"admin", e.login(oeAdmin)}, client{"zed", e.login(oeZed)}
+	for _, tc := range []struct {
+		client
+		path, list, id string
+		min            int
+	}{
+		{admin, "/threats-list", "threatsList", "interactionID", 12},
+		{zed, "/threats-list", "threatsList", "interactionID", 12},
+		{admin, "/agents-list", "agentsList", "agentID", 15},
+		{zed, "/agents-list", "agentsList", "agentID", 1},
+		{admin, "/tools-list", "toolsList", "keyHash", 14},
+		{admin, "/agents-creation-requests-list", "requestsList", "requestID", 12},
+		{zed, "/agents-creation-requests-list", "requestsList", "requestID", 12},
+	} {
+		for query, size := range map[string]int{"": 10, "pageSize=5": 5, "pageSize=100": 100, "pageSize=500": 100, "pageSize=0": 10, "pageSize=x": 10} {
+			name := fmt.Sprintf("%s %s?%s", tc.name, tc.path, query)
+			seen := map[string]bool{}
+			for p, pages := 1, 1; p <= pages; p++ {
+				var got struct{ Total, PageSize, TotalPages int }
+				_, _, data := e.fetch(tc.Client, fmt.Sprintf("%s?%s&page=%d", tc.path, query, p), &got)
+				if pages = (got.Total + size - 1) / size; got.Total < tc.min || got.PageSize != size || got.TotalPages != pages {
+					t.Fatalf("%s page %d = %+v, want total >= %d, size %d, pages %d", name, p, got, tc.min, size, pages)
+				}
+				var rows []map[string]any
+				if err := json.Unmarshal(data[tc.list], &rows); err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+				if want := min(size, got.Total-(p-1)*size); len(rows) != want {
+					t.Errorf("%s page %d has %d rows, want %d", name, p, len(rows), want)
+				}
+				for _, r := range rows {
+					id := fmt.Sprint(r[tc.id])
+					if seen[id] {
+						t.Errorf("%s: %s is on two pages", name, id)
+					}
+					seen[id] = true
+				}
+			}
+		}
+	}
+}
+
+func TestThreatsListIsOrgScoped(t *testing.T) {
+	e := newObsEmailEnv(t)
+	clean := func() { e.exec(`DELETE FROM new_interactions WHERE interaction_id = 'oe-other-org-threat'`) }
+	clean()
+	t.Cleanup(clean)
+	e.addIntent("oe-own", "oe-zed-1", oeBase)
+	e.exec(`UPDATE new_interactions SET threat = 1 WHERE intent_id = 'oe-own'`)
+
+	admin := e.login(oeAdmin)
+	type list struct {
+		Total       int
+		ThreatsList []struct{ InteractionID string }
+	}
+	var before, after list
+	e.fetch(admin, "/threats-list?pageSize=100", &before)
+	e.exec(`INSERT INTO new_interactions (interaction_id, intent_id, organization_id, threat) VALUES ('oe-other-org-threat', 'oe-other-intent', 'oe-other-org', 1)`)
+	e.fetch(admin, "/threats-list?pageSize=100", &after)
+	if len(before.ThreatsList) == 0 || !reflect.DeepEqual(before, after) {
+		t.Errorf("another org's threat changed the list:\nbefore %+v\nafter  %+v", before, after)
+	}
+}
+
 func TestPlaceholderIDsAreEmpty(t *testing.T) {
 	e := newObsEmailEnv(t)
 	e.exec(`UPDATE new_org_users SET did = 'default-id' WHERE email = $1`, oePat)
