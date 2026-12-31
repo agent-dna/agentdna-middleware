@@ -1,0 +1,182 @@
+package test
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/cookiejar"
+	"net/url"
+	"os"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"agentdna-ratelimit-auth/db"
+	"agentdna-ratelimit-auth/handler"
+)
+
+// Needs a disposable Postgres: TEST_DATABASE_URL=postgres://... go test ./test/
+
+// fetch calls GET /dashboard/v1<pathAndQuery> exactly as given (env.get adds
+// range=all) and decodes data into out when it is not nil.
+func (e *obsEmailEnv) fetch(c *http.Client, pathAndQuery string, out any) (int, string, map[string]json.RawMessage) {
+	e.t.Helper()
+	resp, err := c.Get(e.srv.URL + "/dashboard/v1" + pathAndQuery)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var reply struct {
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&reply); err != nil {
+		e.t.Fatalf("GET %s: %v", pathAndQuery, err)
+	}
+	keys := map[string]json.RawMessage{}
+	if len(reply.Data) > 0 {
+		json.Unmarshal(reply.Data, &keys)
+		if out != nil {
+			if err := json.Unmarshal(reply.Data, out); err != nil {
+				e.t.Fatalf("GET %s: %v", pathAndQuery, err)
+			}
+		}
+	}
+	return resp.StatusCode, reply.Message, keys
+}
+
+func (e *obsEmailEnv) exec(q string, args ...any) {
+	e.t.Helper()
+	if _, err := openConn(e.t, os.Getenv("TEST_DATABASE_URL")).Exec(q, args...); err != nil {
+		e.t.Fatalf("%v\n%s", err, q)
+	}
+}
+
+// adminClient is a client logged in as the new_admins row did.
+func (e *obsEmailEnv) adminClient(did string) *http.Client {
+	e.t.Helper()
+	d := db.New(os.Getenv("TEST_DATABASE_URL"))
+	defer d.Close()
+	token := "token-of-" + did
+	sum := sha256.Sum256([]byte(token))
+	if err := d.CreateSession(hex.EncodeToString(sum[:]), db.SessionAccountAdmin, did, "", "", time.Now().Add(time.Hour)); err != nil {
+		e.t.Fatal(err)
+	}
+	e.t.Cleanup(func() { e.exec(`DELETE FROM sessions WHERE account_id = $1`, did) })
+	jar, _ := cookiejar.New(nil)
+	u, _ := url.Parse(e.srv.URL)
+	jar.SetCookies(u, []*http.Cookie{{Name: handler.SessionCookieName, Value: token, Path: "/"}})
+	return &http.Client{Jar: jar}
+}
+
+// addIntent stores an intent of one user -> agent -> app-1 call at a time.
+func (e *obsEmailEnv) addIntent(id, from string, at time.Time) {
+	e.t.Helper()
+	e.exec(`INSERT INTO new_intents (intent_id, initiator_did, organization_id, started_at) VALUES ($1, $2, $3, $4)`, id, from, oeOrg, at)
+	e.exec(`INSERT INTO new_interactions (interaction_id, intent_id, initiator_did, interacted_to_did, organization_id, time, message, tool_keys) VALUES
+		($1::text || '-1', $1, $2, $3, $5, $6, 'hi', '{}'), ($1::text || '-2', $1, $3, $4, $5, $6, 'hi', ARRAY[$4])`,
+		id, from, oeAgentX, oeApp1, oeOrg, at)
+}
+
+type oeIntentList struct {
+	IntentsList []struct {
+		IntentID string `json:"intentID"`
+	} `json:"intentsList"`
+	Total      int            `json:"total"`
+	PageSize   int            `json:"pageSize"`
+	TotalPages int            `json:"totalPages"`
+	Counts     map[string]int `json:"counts"`
+}
+
+func (l oeIntentList) ids() []string {
+	ids := []string{}
+	for _, i := range l.IntentsList {
+		ids = append(ids, i.IntentID)
+	}
+	return ids
+}
+
+func TestAdminInfoAccess(t *testing.T) {
+	e := newObsEmailEnv(t)
+	const other = oeOrg + "-other"
+	// Eve shares ada's username in another org, so user_did_set joins them.
+	e.exec(`INSERT INTO new_admins (did, organization_id, name) VALUES
+		('oe-ai-ada', $1, 'oe-ai-ada'), ('oe-ai-eve', $2, 'oe-ai-ada'), ('oe-ai-unset', NULL, 'oe-ai-unset')`, oeOrg, other)
+	cleanup := func() {
+		e.exec(`DELETE FROM new_admins WHERE did LIKE 'oe-ai-%'`)
+		e.exec(`DELETE FROM new_agents WHERE organization_id = $1`, other)
+		e.exec(`DELETE FROM new_intents WHERE organization_id = $1`, other)
+		e.exec(`DELETE FROM new_interactions WHERE organization_id = $1`, other)
+		e.exec(`DELETE FROM auth_evidence WHERE request_id LIKE 'oe-ai-%'`)
+	}
+	t.Cleanup(cleanup)
+	e.addIntent("oe-ai-here", "oe-ai-ada", oeBase)
+	e.addIntent("oe-ai-there", "oe-ai-ada", oeBase)
+	e.exec(`UPDATE new_intents SET organization_id = $1 WHERE intent_id = 'oe-ai-there'`, other)
+	e.exec(`UPDATE new_interactions SET organization_id = $1, threat = 1 WHERE intent_id = 'oe-ai-there'`, other)
+	e.exec(`UPDATE new_interactions SET signature = interaction_id WHERE intent_id LIKE 'oe-ai-%'`)
+	e.exec(`UPDATE new_interactions SET tool_keys = ARRAY[$1] WHERE interaction_id = 'oe-ai-there-2'`, oeApp2)
+	e.exec(`INSERT INTO new_agents (did, name, organization_id, deployer_did) VALUES
+		('oe-ai-agent-here', 'Here', $1, 'oe-ai-ada'), ('oe-ai-agent-there', 'There', $2, 'oe-ai-ada')`, oeOrg, other)
+	e.exec(`INSERT INTO auth_evidence (request_id, source, credential_id) VALUES
+		('oe-ai-here-1', 'client_out', 'oe-ai-cred-here'), ('oe-ai-there-1', 'client_out', 'oe-ai-cred-there')`)
+
+	ada, eve, unset := e.adminClient("oe-ai-ada"), e.adminClient("oe-ai-eve"), e.adminClient("oe-ai-unset")
+	for _, c := range []struct {
+		name   string
+		client *http.Client
+		did    string
+		want   int
+	}{
+		{"a user, an admin of the org", e.login(oeZed), "oe-ai-ada", 403},
+		{"a user, an unknown admin", e.login(oeZed), "oe-ai-nobody", 403},
+		{"an admin, themselves", ada, "oe-ai-ada", 200},
+		{"an admin, another of the org", ada, "oe-admin-row", 200},
+		{"an org user who is an admin, their admin row", e.login(oeAdmin), "oe-admin-row", 200},
+		{"an admin, another org's", ada, "oe-ai-eve", 403},
+		{"an admin, one with no org", ada, "oe-ai-unset", 403},
+		{"an admin with no org, themselves", unset, "oe-ai-unset", 200},
+		{"another org's admin, themselves", eve, "oe-ai-eve", 200},
+		{"an admin, an unknown one", ada, "oe-ai-nobody", 404},
+	} {
+		if code, msg, _ := e.fetch(c.client, "/admins/"+c.did, nil); code != c.want {
+			t.Errorf("%s: %d %q, want %d", c.name, code, msg, c.want)
+		}
+	}
+
+	var info struct {
+		User struct {
+			UserID                                                             string
+			DIDs                                                               []string
+			TotalInteractions, TotalThreats, TotalIntents, TotalAgentsDeployed int
+		}
+		Intents     oeIntentList
+		Threats     struct{ Total int }
+		Agents      struct{ List []struct{ AgentDID string } }
+		Apps        struct{ List []struct{ AppDID string } }
+		Credentials json.RawMessage
+	}
+	e.fetch(ada, "/admins/oe-ai-ada", &info)
+	u := info.User
+	if u.UserID != "oe-ai-ada" || !reflect.DeepEqual(u.DIDs, []string{"oe-ai-ada"}) || u.TotalInteractions != 1 || u.TotalThreats != 0 || u.TotalIntents != 1 || u.TotalAgentsDeployed != 1 {
+		t.Errorf("user covers another org: %+v", u)
+	}
+	if info.Intents.Total != 1 || info.Threats.Total != 0 ||
+		len(info.Agents.List) != 1 || info.Agents.List[0].AgentDID != "oe-ai-agent-here" ||
+		len(info.Apps.List) != 1 || info.Apps.List[0].AppDID != oeApp1 {
+		t.Errorf("lists cover another org: %+v", info)
+	}
+	if creds := string(info.Credentials); !strings.Contains(creds, "oe-ai-cred-here") || strings.Contains(creds, "oe-ai-cred-there") {
+		t.Errorf("credentials: %s", creds)
+	}
+
+	// The unscoped form still covers every org.
+	d := db.New(os.Getenv("TEST_DATABASE_URL"))
+	defer d.Close()
+	if n, err := d.CountCredentialsByUser(context.Background(), "oe-ai-ada", ""); err != nil || n != 2 {
+		t.Errorf("credentials in every org = %d, %v, want 2", n, err)
+	}
+}

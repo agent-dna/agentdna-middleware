@@ -43,7 +43,7 @@ func TestAdminDetailGroupsDIDsByUsername(t *testing.T) {
 		}
 	}
 
-	r, err := d.GetAdminDetail("admin-old")
+	r, err := d.GetAdminDetail("admin-old", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +70,7 @@ func TestAdminDetailGroupsDIDsByUsername(t *testing.T) {
 		t.Errorf("CountInteractionsByUser(admin-new) = %d, want 1", n)
 	}
 
-	if _, err := d.GetAdminDetail("no-such-admin"); err == nil {
+	if _, err := d.GetAdminDetail("no-such-admin", ""); err == nil {
 		t.Error("GetAdminDetail found an unknown DID")
 	}
 
@@ -81,7 +81,7 @@ func TestAdminDetailGroupsDIDsByUsername(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Exec(`DELETE FROM new_admins WHERE name = 'carol'`)
-	r, err = d.GetAdminDetail("admin-noorg-1")
+	r, err = d.GetAdminDetail("admin-noorg-1", "")
 	if err != nil {
 		t.Fatal(err)
 	}

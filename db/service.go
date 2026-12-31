@@ -2747,10 +2747,11 @@ func (d *DB) GetUserEmailByDID(ctx context.Context, did string) (string, error) 
 
 // GetAdminDetail is GetUserDetail for an admin, read from new_admins. An
 // admin's DIDs are every new_admins row sharing their admin-server username
-// (see user_did_set), oldest first; the newest is their primary DID. Nothing
-// is org-scoped: like GetAdminByDID, organization_id may be unset, and the
-// totals cover every org. Admins have no agent access list.
-func (d *DB) GetAdminDetail(adminDID string) (*UserInfoRecord, error) {
+// (see user_did_set), oldest first; the newest is their primary DID. With an
+// orgID, rows of other orgs' admins who share that username are left out (a
+// row's organization_id may be unset) and the totals cover that org only; an
+// empty orgID covers every org. Admins have no agent access list.
+func (d *DB) GetAdminDetail(adminDID, orgID string) (*UserInfoRecord, error) {
 	r := &UserInfoRecord{}
 	var lastAt sql.NullTime
 	err := d.conn.QueryRow(`
@@ -2759,6 +2760,7 @@ func (d *DB) GetAdminDetail(adminDID string) (*UserInfoRecord, error) {
 			       COALESCE(created_at, NOW()) AS created_at
 			FROM new_admins
 			WHERE did IN (SELECT user_did_set($1))
+			  AND ($2 = '' OR did = $1 OR COALESCE(organization_id, '') IN ('', $2))
 		)
 		SELECT
 			(SELECT did FROM admin_rows ORDER BY created_at DESC, did DESC LIMIT 1),
@@ -2766,13 +2768,13 @@ func (d *DB) GetAdminDetail(adminDID string) (*UserInfoRecord, error) {
 			COALESCE((SELECT email FROM admin_rows WHERE did = $1), ''),
 			COALESCE((SELECT name FROM admin_rows WHERE did = $1), ''),
 			(SELECT MIN(created_at) FROM admin_rows),
-			(SELECT COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) FROM new_interactions WHERE initiator_did IN (SELECT user_did_set($1))) AS total_interactions,
-			(SELECT COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) FROM new_interactions WHERE initiator_did IN (SELECT user_did_set($1)) AND threat = 1) AS total_threats,
-			(SELECT COUNT(*) FROM new_intents WHERE initiator_did IN (SELECT user_did_set($1))) AS total_intents,
+			(SELECT COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) FROM new_interactions WHERE ($2 = '' OR organization_id = $2) AND initiator_did IN (SELECT user_did_set($1))) AS total_interactions,
+			(SELECT COUNT(DISTINCT COALESCE(NULLIF(signature, ''), interaction_id)) FROM new_interactions WHERE ($2 = '' OR organization_id = $2) AND initiator_did IN (SELECT user_did_set($1)) AND threat = 1) AS total_threats,
+			(SELECT COUNT(*) FROM new_intents WHERE ($2 = '' OR organization_id = $2) AND initiator_did IN (SELECT user_did_set($1))) AS total_intents,
 			(SELECT COUNT(DISTINCT a.did) FROM new_agents a WHERE `+ownerAgentFilter+`) AS total_agents_owned,
-			(SELECT MAX(i.time) FROM new_interactions i WHERE i.initiator_did IN (SELECT user_did_set($1))) AS last_active
+			(SELECT MAX(i.time) FROM new_interactions i WHERE ($2 = '' OR i.organization_id = $2) AND i.initiator_did IN (SELECT user_did_set($1))) AS last_active
 		WHERE EXISTS (SELECT 1 FROM admin_rows WHERE did = $1)`,
-		adminDID, "",
+		adminDID, orgID,
 	).Scan(
 		&r.UserDID, pq.Array(&r.DIDs), &r.UserName, &r.DisplayName, &r.CreatedAt,
 		&r.TotalInteractions, &r.TotalThreats, &r.TotalIntents,
@@ -3707,7 +3709,8 @@ const credentialUsesHead = `
 		            WHEN e.res_key_hash <> '' THEN e.res_name
 		            ELSE i.interacted_to_name END AS actor_name,
 		       NULLIF(ni.initiator_did, '') AS initiator_did,
-		       ni.initiator_name AS initiator_name
+		       ni.initiator_name AS initiator_name,
+		       COALESCE(i.organization_id, '') AS organization_id
 		FROM auth_evidence e
 		LEFT JOIN new_interactions i ON i.signature = e.request_id
 		LEFT JOIN new_intents ni ON ni.intent_id = NULLIF(i.intent_id, '')
@@ -3997,18 +4000,18 @@ const (
 	presentedByAgent = ` WHERE u.actor_did = $2`
 )
 
-func (d *DB) countCredentialsPresented(ctx context.Context, where, actorDID string) (int, error) {
+func (d *DB) countCredentialsPresented(ctx context.Context, where, actorDID, orgID string) (int, error) {
 	var total int
 	err := d.conn.QueryRowContext(ctx, credentialUsesCTE+`
-		SELECT COUNT(DISTINCT u.credential_id) FROM uses u`+where,
-		"", actorDID,
+		SELECT COUNT(DISTINCT u.credential_id) FROM uses u`+where+` AND ($3::text = '' OR u.organization_id = $3::text)`,
+		"", actorDID, orgID,
 	).Scan(&total)
 	return total, err
 }
 
 // listCredentialsPresented returns a page of the credentials matching where,
 // most recently used first.
-func (d *DB) listCredentialsPresented(ctx context.Context, where, actorDID string, limit, offset int) ([]*PresentedCredential, error) {
+func (d *DB) listCredentialsPresented(ctx context.Context, where, actorDID, orgID string, limit, offset int) ([]*PresentedCredential, error) {
 	rows, err := d.conn.QueryContext(ctx, credentialUsesCTE+`
 		SELECT u.credential_id,
 		       COALESCE((array_agg(u.auth_method ORDER BY u.used_at DESC NULLS LAST))[1], ''),
@@ -4017,11 +4020,11 @@ func (d *DB) listCredentialsPresented(ctx context.Context, where, actorDID strin
 		       MIN(u.used_at), MAX(u.used_at),
 		       COALESCE(cs.status, 'active'), COALESCE(cs.reason, ''), COALESCE(cs.updated_by, ''), cs.updated_at
 		FROM uses u
-		LEFT JOIN credentials cs ON cs.credential_id = u.credential_id`+where+`
+		LEFT JOIN credentials cs ON cs.credential_id = u.credential_id`+where+` AND ($5::text = '' OR u.organization_id = $5::text)
 		GROUP BY u.credential_id, cs.status, cs.reason, cs.updated_by, cs.updated_at
 		ORDER BY MAX(u.used_at) DESC NULLS LAST, u.credential_id
 		LIMIT $3 OFFSET $4`,
-		"", actorDID, limit, offset,
+		"", actorDID, limit, offset, orgID,
 	)
 	if err != nil {
 		return nil, err
@@ -4041,26 +4044,26 @@ func (d *DB) listCredentialsPresented(ctx context.Context, where, actorDID strin
 }
 
 // CountCredentialsByUser counts the credentials presented by any DID of the
-// user holding userDID.
-func (d *DB) CountCredentialsByUser(ctx context.Context, userDID string) (int, error) {
-	return d.countCredentialsPresented(ctx, presentedByUser, userDID)
+// user holding userDID, in orgID's interactions (empty: any org).
+func (d *DB) CountCredentialsByUser(ctx context.Context, userDID, orgID string) (int, error) {
+	return d.countCredentialsPresented(ctx, presentedByUser, userDID, orgID)
 }
 
 // GetCredentialsByUser returns a page of the credentials presented by any DID
-// of the user holding userDID, most recently used first.
-func (d *DB) GetCredentialsByUser(ctx context.Context, userDID string, limit, offset int) ([]*PresentedCredential, error) {
-	return d.listCredentialsPresented(ctx, presentedByUser, userDID, limit, offset)
+// of the user holding userDID, most recently used first; orgID as above.
+func (d *DB) GetCredentialsByUser(ctx context.Context, userDID, orgID string, limit, offset int) ([]*PresentedCredential, error) {
+	return d.listCredentialsPresented(ctx, presentedByUser, userDID, orgID, limit, offset)
 }
 
 // CountCredentialsByAgent counts the credentials agentDID presented.
 func (d *DB) CountCredentialsByAgent(ctx context.Context, agentDID string) (int, error) {
-	return d.countCredentialsPresented(ctx, presentedByAgent, agentDID)
+	return d.countCredentialsPresented(ctx, presentedByAgent, agentDID, "")
 }
 
 // GetCredentialsByAgent returns a page of the credentials agentDID presented,
 // most recently used first.
 func (d *DB) GetCredentialsByAgent(ctx context.Context, agentDID string, limit, offset int) ([]*PresentedCredential, error) {
-	return d.listCredentialsPresented(ctx, presentedByAgent, agentDID, limit, offset)
+	return d.listCredentialsPresented(ctx, presentedByAgent, agentDID, "", limit, offset)
 }
 
 // CredentialObserved reports whether credential id appears in any auth evidence.

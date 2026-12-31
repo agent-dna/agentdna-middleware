@@ -1459,13 +1459,13 @@ type AccountInfo = {
 
 An admin's profile. `:id` is the admin's DID.
 
-**Auth:** Session + key. There is no admin check on this route.
+**Auth:** Admin, for their own record or an admin of their own org
 
 **Query:** the same page parameters as [`user-info`](#get-dashboardv1user-info).
 
-**200** `data`: `AccountInfo`, without `user.status`. Lists cover every org.
+**200** `data`: `AccountInfo`, without `user.status`. Lists and totals cover the caller's org only.
 
-**Errors:** `404` `admin not found` · `500`
+**Errors:** `403` `not authorized` · `404` `admin not found` · `500`
 
 ### POST /dashboard/v1/create-user
 

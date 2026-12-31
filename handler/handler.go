@@ -2893,15 +2893,30 @@ func (h *Handler) UserInfo(c *gin.Context) {
 
 // AdminInfo is UserInfo for an admin, addressed by DID in the path. The
 // response has the same shape as /user-info so the profile page can share it.
-
+// Only admins may call it, for themselves or an admin of their own org, and it
+// covers that org only.
 func (h *Handler) AdminInfo(c *gin.Context) {
 	adminID := c.Param("id")
+	orgID := c.GetString(CtxOrgID)
+	if !c.GetBool(CtxIsAdmin) || orgID == "" {
+		c.JSON(http.StatusForbidden, Response{Status: false, Message: "not authorized"})
+		return
+	}
 	if adminID == "" {
 		c.JSON(http.StatusBadRequest, Response{Status: false, Message: "id is required"})
 		return
 	}
 
-	admin, err := h.db.GetAdminDetail(adminID)
+	target, err := h.db.GetAdminByDID(adminID)
+	if err == nil && target.OrganizationID != orgID && !isOwnAdminRecord(c, target) {
+		log.Printf("[AdminInfo] caller=%q refused: admin did=%q is in org %q", c.GetString(CtxDID), adminID, target.OrganizationID)
+		c.JSON(http.StatusForbidden, Response{Status: false, Message: "not authorized"})
+		return
+	}
+	var admin *db.UserInfoRecord
+	if err == nil {
+		admin, err = h.db.GetAdminDetail(adminID, orgID)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		log.Printf("[AdminInfo] no admin did=%q", adminID)
 		c.JSON(http.StatusNotFound, Response{Status: false, Message: "admin not found"})
@@ -2912,12 +2927,19 @@ func (h *Handler) AdminInfo(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: "failed to load admin"})
 		return
 	}
-	h.writeAccountInfo(c.Request.Context(), c, "", adminID, admin, nil)
+	h.writeAccountInfo(c.Request.Context(), c, orgID, adminID, admin, nil)
+}
+
+// isOwnAdminRecord reports whether a is the caller's own admin row, by DID or,
+// for an org user who is an admin through their email, by that email. Such a
+// row may have no organization_id, which login accepts.
+func isOwnAdminRecord(c *gin.Context, a *db.AdminRecord) bool {
+	email := c.GetString(CtxEmail)
+	return a.DID == c.GetString(CtxDID) || (email != "" && a.Email == email)
 }
 
 // writeAccountInfo renders an account's detail record plus its paginated
-// intents, threats, agents and apps. An empty orgID lists them across every
-// org. A non-nil status delivers the account's user.status: the admin
+// intents, threats, agents and apps, all within orgID. A non-nil status delivers the account's user.status: the admin
 // server's is_active, or statusNoDetail when it gave no answer. The queries
 // stop when ctx ends, and the reply is then 504.
 func (h *Handler) writeAccountInfo(ctx context.Context, c *gin.Context, orgID, userID string, user *db.UserInfoRecord, status <-chan any) {
@@ -3049,12 +3071,12 @@ func (h *Handler) writeAccountInfo(ctx context.Context, c *gin.Context, orgID, u
 
 	// Credentials this user presented, from any of their DIDs: the same rule
 	// as the users list on /credential-info, so the two pages agree.
-	totalCredentials, err := h.db.CountCredentialsByUser(ctx, userID)
+	totalCredentials, err := h.db.CountCredentialsByUser(ctx, userID, orgID)
 	if err != nil {
 		accountInfoError(ctx, c, "credentials", err)
 		return
 	}
-	credentials, err := h.db.GetCredentialsByUser(ctx, userID, credentialsPageSize, (credentialsPage-1)*credentialsPageSize)
+	credentials, err := h.db.GetCredentialsByUser(ctx, userID, orgID, credentialsPageSize, (credentialsPage-1)*credentialsPageSize)
 	if err != nil {
 		accountInfoError(ctx, c, "credentials", err)
 		return
