@@ -1,11 +1,33 @@
 package db
 
 import (
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/lib/pq"
 )
+
+// TimeWindow is a span of time: Start is included, End is not. A zero Start or
+// End leaves that side open.
+type TimeWindow struct {
+	Start, End time.Time
+}
+
+// sql is the condition keeping column within w, starting with AND ("" when
+// both sides are open). It appends its values to args.
+func (w TimeWindow) sql(column string, args *[]any) string {
+	cond := ""
+	if !w.Start.IsZero() {
+		*args = append(*args, w.Start)
+		cond += fmt.Sprintf(" AND %s >= $%d", column, len(*args))
+	}
+	if !w.End.IsZero() {
+		*args = append(*args, w.End)
+		cond += fmt.Sprintf(" AND %s < $%d", column, len(*args))
+	}
+	return cond
+}
 
 // ObsHop is one interaction row resolved to its threat code/title, for the
 // observability page's hop classification and gate logic. Same threat join
@@ -22,13 +44,12 @@ type ObsHop struct {
 	Title    string
 }
 
-// GetObservabilityHops returns every interaction for the org within the given
-// time window. One that reached a tool goes to that tool's key_hash: tools
+// GetObservabilityHops returns every interaction for the org within window. One that reached a tool goes to that tool's key_hash: tools
 // don't sign, so the stored receiver is whoever signed next. Unless allIntents (the admin view), results are restricted to
 // the intents any of scopeDIDs may see (user_intent_ids, which expands each
 // DID to its user's other DIDs) — with no real DID among them, nothing, never
 // the whole org.
-func (d *DB) GetObservabilityHops(orgID string, since time.Time, allIntents bool, scopeDIDs []string) ([]*ObsHop, error) {
+func (d *DB) GetObservabilityHops(orgID string, window TimeWindow, allIntents bool, scopeDIDs []string) ([]*ObsHop, error) {
 	query := `
 		SELECT ni.intent_id, ni.initiator_did, COALESCE(tool.key_hash, ni.interacted_to_did), ni.time, ni.threat,
 		       COALESCE(t.threat_code, 0), COALESCE(tc.title, '')
@@ -37,11 +58,14 @@ func (d *DB) GetObservabilityHops(orgID string, since time.Time, allIntents bool
 		LEFT JOIN threat_codes tc ON tc.code = t.threat_code
 		LEFT JOIN LATERAL unnest(ni.tool_keys) AS tool(key_hash) ON TRUE
 		WHERE ni.time >= $1`
-	args := []any{since}
+	// Start is always compared, zero included, so rows without a time are
+	// never returned.
+	args := []any{window.Start}
+	query += TimeWindow{End: window.End}.sql("ni.time", &args)
 	if !allIntents {
-		query += ` AND ni.intent_id IN (
-			SELECT s.intent_id FROM unnest($2::text[]) AS u(did), LATERAL user_intent_ids(u.did) AS s(intent_id))`
 		args = append(args, pq.Array(scopeDIDs))
+		query += fmt.Sprintf(` AND ni.intent_id IN (
+			SELECT s.intent_id FROM unnest($%d::text[]) AS u(did), LATERAL user_intent_ids(u.did) AS s(intent_id))`, len(args))
 	}
 	query += ` ORDER BY ni.time ASC`
 

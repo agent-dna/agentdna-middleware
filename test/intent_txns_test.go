@@ -114,9 +114,9 @@ func TestIntentTxnStatus(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	counts, err := d.IntentCountsByOrg(ctx, org)
+	counts, err := d.IntentCountsByOrg(ctx, org, db.TimeWindow{})
 	must(err)
-	list, err := d.GetIntentsByOrg(ctx, org, db.IntentFilterFailed, 10, 0)
+	list, err := d.GetIntentsByOrg(ctx, org, db.IntentFilterFailed, db.TimeWindow{}, 10, 0)
 	must(err)
 	if counts.Failed != 1 || counts.Total(db.IntentFilterFailed) != 1 || len(list) != 1 || list[0].ChainStatus != F {
 		t.Errorf("failed filter: counts %+v, list %v", counts, list)

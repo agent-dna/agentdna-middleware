@@ -1681,6 +1681,13 @@ func (h *Handler) IntentList(c *gin.Context) {
 		return
 	}
 
+	// range, or from and to: intents started then. Applied in SQL too.
+	period, err := parseListPeriod(c.Request.URL.Query(), time.Now(), "all")
+	if err != nil {
+		c.JSON(http.StatusBadRequest, Response{Status: false, Message: err.Error()})
+		return
+	}
+
 	isAdmin := c.GetBool(CtxIsAdmin)
 	userDID := c.GetString(CtxDID)
 	ctx := c.Request.Context()
@@ -1689,26 +1696,25 @@ func (h *Handler) IntentList(c *gin.Context) {
 
 	var counts db.IntentCounts
 	var intents []*db.IntentRecord
-	var err error
 
 	if isAdmin {
-		counts, err = h.db.IntentCountsByOrg(ctx, orgID)
+		counts, err = h.db.IntentCountsByOrg(ctx, orgID, period.window)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to count intents: %v", err)})
 			return
 		}
-		intents, err = h.db.GetIntentsByOrg(ctx, orgID, filter, pageSize, offset)
+		intents, err = h.db.GetIntentsByOrg(ctx, orgID, filter, period.window, pageSize, offset)
 	} else {
 		if userDID == "" {
 			log.Printf("[IntentList] userDID is empty — user will see 0 intents")
 		}
-		counts, err = h.db.IntentCountsByUser(ctx, userDID, orgID)
+		counts, err = h.db.IntentCountsByUser(ctx, userDID, orgID, period.window)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to count intents: %v", err)})
 			return
 		}
 		log.Printf("[IntentList] user query returned total=%d for userDID=%q orgID=%q", counts.All, userDID, orgID)
-		intents, err = h.db.GetIntentsByUser(ctx, userDID, orgID, filter, pageSize, offset)
+		intents, err = h.db.GetIntentsByUser(ctx, userDID, orgID, filter, period.window, pageSize, offset)
 	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to fetch intents: %v", err)})
@@ -1722,7 +1728,7 @@ func (h *Handler) IntentList(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, Response{
 		Status: true,
-		Data: gin.H{
+		Data: period.addDates(gin.H{
 			"intentsList": h.buildIntentList(intents),
 			"filter":      filterName,
 			"total":       total,
@@ -1730,7 +1736,7 @@ func (h *Handler) IntentList(c *gin.Context) {
 			"pageSize":    pageSize,
 			"totalPages":  (total + pageSize - 1) / pageSize,
 			// Whole scope (org for an admin, the user's intents otherwise),
-			// not affected by filter or page: tab badges and the
+			// within the period, whatever the filter or page: tab badges and the
 			// Incidents Flagged card.
 			"counts": gin.H{
 				"all":       counts.All,
@@ -1739,7 +1745,7 @@ func (h *Handler) IntentList(c *gin.Context) {
 				"incidents": counts.Incidents,
 				"failed":    counts.Failed,
 			},
-		},
+		}),
 	})
 }
 
@@ -2047,7 +2053,7 @@ func (h *Handler) UserIntents(c *gin.Context) {
 		return
 	}
 
-	intents, err := h.db.GetIntentsByUser(c.Request.Context(), userDID, orgID, db.IntentFilterAll, pageSize, offset)
+	intents, err := h.db.GetIntentsByUser(c.Request.Context(), userDID, orgID, db.IntentFilterAll, db.TimeWindow{}, pageSize, offset)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to fetch intents: %v", err)})
 		return
@@ -2951,7 +2957,7 @@ func (h *Handler) writeAccountInfo(ctx context.Context, c *gin.Context, orgID, u
 	// Intents — same scope and per-intent stats as /user-intents, so the
 	// threats below belong to exactly these intents.
 	totalIntents, _ := h.db.CountIntentsByUser(ctx, userID, orgID)
-	intents, err := h.db.GetIntentsByUser(ctx, userID, orgID, db.IntentFilterAll, pageSize, (intentsPage-1)*pageSize)
+	intents, err := h.db.GetIntentsByUser(ctx, userID, orgID, db.IntentFilterAll, db.TimeWindow{}, pageSize, (intentsPage-1)*pageSize)
 	if err != nil {
 		accountInfoError(ctx, c, "intents", err)
 		return

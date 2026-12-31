@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -82,6 +83,87 @@ func (e *obsEmailEnv) addIntent(id, from string, at time.Time) {
 		id, from, oeAgentX, oeApp1, oeOrg, at)
 }
 
+// obsPaths is every observability endpoint with the parameters it requires.
+var obsPaths = []string{
+	"/observability-summary?",
+	"/observability-graph?",
+	"/observability-users?",
+	"/observability-user-flow?userDID=oe-zed-1&",
+	"/observability-agent-flow?userDID=oe-zed-1&agentDID=" + oeAgentX + "&",
+	"/observability-app-flow?appDID=" + oeApp1 + "&agentDID=" + oeAgentX + "&",
+	"/observability-intents?userDID=oe-zed-1&agentDID=" + oeAgentX + "&",
+	"/observability-paths?",
+}
+
+var badPeriods = map[string]string{
+	"range=1h":                               "range must be 24h, 7d, 30d or all",
+	"from=2026-12-01&to=nope":                "from and to are both required, as YYYY-MM-DD",
+	"from=2026-12-01":                        "from and to are both required, as YYYY-MM-DD",
+	"to=2026-12-01":                          "from and to are both required, as YYYY-MM-DD",
+	"from=2026-12-02&to=2026-12-01":          "from must not be after to",
+	"from=2026-01-01&to=2026-04-01":          "the range can be at most 90 days",
+	"range=7d&from=2026-12-01&to=2026-12-02": "use either range or from and to, not both",
+}
+
+// seedEdges puts one intent on each side of both edges of 10-12 Dec 2026.
+func seedEdges(e *obsEmailEnv) {
+	e.addIntent("oe-e-before", "oe-zed-1", time.Date(2026, 12, 9, 23, 59, 59, 0, time.UTC))
+	e.addIntent("oe-e-first", "oe-zed-1", time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC))
+	e.addIntent("oe-e-last", "oe-zed-1", time.Date(2026, 12, 12, 23, 59, 59, 0, time.UTC))
+	e.addIntent("oe-e-after", "oe-zed-1", time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC))
+}
+
+func TestObservabilityDates(t *testing.T) {
+	e := newObsEmailEnv(t)
+	seedEdges(e)
+	admin := e.login(oeAdmin)
+
+	for _, path := range obsPaths {
+		// 10-12 Dec has data; 1-2 Jan 2020 has none.
+		for _, dates := range [][2]string{{"2026-12-10", "2026-12-12"}, {"2020-01-01", "2020-01-02"}} {
+			code, msg, data := e.fetch(admin, path+"from="+dates[0]+"&to="+dates[1], nil)
+			if code != 200 || string(data["from"]) != `"`+dates[0]+`"` || string(data["to"]) != `"`+dates[1]+`"` {
+				t.Errorf("%s %v = %d %q, from=%s to=%s", path, dates, code, msg, data["from"], data["to"])
+			}
+		}
+		for _, q := range []string{"range=all", "range=30d", ""} {
+			code, msg, data := e.fetch(admin, path+q, nil)
+			if code != 200 || data["from"] != nil || data["to"] != nil {
+				t.Errorf("%s%s = %d %q, from=%s to=%s; want 200 without dates", path, q, code, msg, data["from"], data["to"])
+			}
+		}
+		for q, want := range badPeriods {
+			if code, msg, _ := e.fetch(admin, path+q, nil); code != 400 || msg != want {
+				t.Errorf("%s%s = %d %q, want 400 %q", path, q, code, msg, want)
+			}
+		}
+	}
+
+	// Both edge days are included in full, and nothing outside them. As a
+	// user too: their scope is a second parameter of the same query.
+	for name, c := range map[string]*http.Client{"admin": admin, "zed": e.login(oeZed)} {
+		var got oeIntents
+		e.fetch(c, "/observability-intents?userDID=oe-zed-1&agentDID="+oeAgentX+"&from=2026-12-10&to=2026-12-12", &got)
+		if ids := sorted(intentIDs(got)); !reflect.DeepEqual(ids, []string{"oe-e-first", "oe-e-last"}) {
+			t.Errorf("%s: 10-12 Dec has %v", name, ids)
+		}
+		e.fetch(c, "/observability-intents?userDID=oe-zed-1&agentDID="+oeAgentX+"&range=all", &got)
+		if got.Total != 5 {
+			t.Errorf("%s: range=all has %d intents, want 5", name, got.Total)
+		}
+	}
+	var sum struct {
+		Range            string `json:"range"`
+		ToolInteractions int    `json:"toolInteractions"`
+	}
+	e.fetch(admin, "/observability-summary?from=2026-12-10&to=2026-12-12", &sum)
+	if sum.Range != "custom" || sum.ToolInteractions != 2 {
+		t.Errorf("summary = %+v, want custom with 2 app calls", sum)
+	}
+}
+
+func sorted(s []string) []string { sort.Strings(s); return s }
+
 type oeIntentList struct {
 	IntentsList []struct {
 		IntentID string `json:"intentID"`
@@ -98,6 +180,34 @@ func (l oeIntentList) ids() []string {
 		ids = append(ids, i.IntentID)
 	}
 	return ids
+}
+
+func TestIntentListDates(t *testing.T) {
+	e := newObsEmailEnv(t)
+	seedEdges(e)
+	for name, c := range map[string]*http.Client{"admin": e.login(oeAdmin), "zed": e.login(oeZed)} {
+		var page oeIntentList
+		_, _, data := e.fetch(c, "/intent-list?from=2026-12-10&to=2026-12-12&pageSize=1&page=2", &page)
+		// Newest first, so page 2 of 1 is the first day's.
+		if !reflect.DeepEqual(page.ids(), []string{"oe-e-first"}) || page.Total != 2 || page.TotalPages != 2 || page.Counts["all"] != 2 || page.Counts["safe"] != 2 {
+			t.Errorf("%s: %+v", name, page)
+		}
+		if string(data["from"]) != `"2026-12-10"` || string(data["to"]) != `"2026-12-12"` {
+			t.Errorf("%s: from=%s to=%s", name, data["from"], data["to"])
+		}
+		var none, all oeIntentList
+		e.fetch(c, "/intent-list", &none)
+		e.fetch(c, "/intent-list?range=all", &all)
+		want := map[string]int{"admin": 10, "zed": 5}[name]
+		if none.Total != want || all.Total != want {
+			t.Errorf("%s: no dates %d, range=all %d, want %d", name, none.Total, all.Total, want)
+		}
+		for q, want := range badPeriods {
+			if code, msg, _ := e.fetch(c, "/intent-list?"+q, nil); code != 400 || msg != want {
+				t.Errorf("intent-list?%s = %d %q, want 400 %q", q, code, msg, want)
+			}
+		}
+	}
 }
 
 func TestListPageSize(t *testing.T) {

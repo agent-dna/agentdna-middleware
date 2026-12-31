@@ -41,19 +41,29 @@ func parseHomePeriod(q url.Values, now time.Time) (*db.HomePeriod, error) {
 		return homePeriod(now.UTC().Truncate(time.Second), days), nil
 	}
 
+	first, end, err := parseDays(from, to)
+	if err != nil {
+		return nil, err
+	}
+	return homePeriod(end, int(end.Sub(first)/homeDay)), nil
+}
+
+// parseDays reads two UTC days, both included and at most 90 days in all, as
+// the start of the first and the end of the last (the next day's midnight).
+func parseDays(from, to string) (start, end time.Time, err error) {
 	first, err1 := time.Parse(time.DateOnly, from)
 	last, err2 := time.Parse(time.DateOnly, to)
-	if err1 != nil || err2 != nil {
-		return nil, errHomeDates
+	switch {
+	case err1 != nil || err2 != nil:
+		err = errHomeDates
+	case first.After(last):
+		err = errHomeOrder
+	case int(last.Sub(first)/homeDay)+1 > homeMaxDays:
+		err = errHomeLong
+	default:
+		return first, last.Add(homeDay), nil
 	}
-	if first.After(last) {
-		return nil, errHomeOrder
-	}
-	days := int(last.Sub(first)/homeDay) + 1
-	if days > homeMaxDays {
-		return nil, errHomeLong
-	}
-	return homePeriod(last.Add(homeDay), days), nil
+	return time.Time{}, time.Time{}, err
 }
 
 // homePeriod is the days up to end, in hourly slots for one day and daily

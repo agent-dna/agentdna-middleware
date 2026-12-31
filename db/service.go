@@ -599,26 +599,31 @@ const intentCountsSelect = `
 	           WHERE threat = 1 GROUP BY intent_id) t ON t.intent_id = ni.intent_id
 `
 
-// IntentCountsByOrg returns the intent and incident counts of a whole org.
-func (d *DB) IntentCountsByOrg(ctx context.Context, orgID string) (IntentCounts, error) {
+// IntentCountsByOrg returns the intent and incident counts of a whole org, over
+// the intents started within window.
+func (d *DB) IntentCountsByOrg(ctx context.Context, orgID string, window TimeWindow) (IntentCounts, error) {
 	var c IntentCounts
-	err := d.conn.QueryRowContext(ctx, intentCountsSelect+`WHERE ni.organization_id = $1`, orgID).
+	args := []any{orgID}
+	where := `WHERE ni.organization_id = $1` + window.sql("ni.started_at", &args)
+	err := d.conn.QueryRowContext(ctx, intentCountsSelect+where, args...).
 		Scan(&c.All, &c.WithIncidents, &c.Incidents, &c.Failed)
 	return c, err
 }
 
 // IntentCountsByUser returns the intent and incident counts of the intents
-// userDID may see (the same scope as GetIntentsByUser).
-func (d *DB) IntentCountsByUser(ctx context.Context, userDID, orgID string) (IntentCounts, error) {
+// userDID may see (the same scope as GetIntentsByUser) and started within window.
+func (d *DB) IntentCountsByUser(ctx context.Context, userDID, orgID string, window TimeWindow) (IntentCounts, error) {
 	var c IntentCounts
-	err := d.conn.QueryRowContext(ctx, userScopeIntentsCTE+intentCountsSelect+
-		`WHERE ni.intent_id IN (SELECT intent_id FROM user_intents)`,
-		userDID, orgID,
+	args := []any{userDID, orgID}
+	where := `WHERE ni.intent_id IN (SELECT intent_id FROM user_intents)` + window.sql("ni.started_at", &args)
+	err := d.conn.QueryRowContext(ctx, userScopeIntentsCTE+intentCountsSelect+where, args...,
 	).Scan(&c.All, &c.WithIncidents, &c.Incidents, &c.Failed)
 	return c, err
 }
 
-func (d *DB) GetIntentsByUser(ctx context.Context, userDID, orgID string, filter IntentFilter, limit, offset int) ([]*IntentRecord, error) {
+func (d *DB) GetIntentsByUser(ctx context.Context, userDID, orgID string, filter IntentFilter, window TimeWindow, limit, offset int) ([]*IntentRecord, error) {
+	args := []any{userDID, orgID, limit, offset}
+	inWindow := window.sql("ni.started_at", &args)
 	rows, err := d.conn.QueryContext(ctx, userScopeIntentsCTE+`
 		SELECT ni.intent_id, ni.initiator_did,
 		       COALESCE(NULLIF(u.name, ''), NULLIF(ag_init.name, ''), NULLIF(ni.initiator_name, ''), ''),
@@ -641,11 +646,11 @@ func (d *DB) GetIntentsByUser(ctx context.Context, userDID, orgID string, filter
 		LEFT JOIN new_interactions i ON i.intent_id = ni.intent_id
 		LEFT JOIN new_agents a ON a.did = i.interacted_to_did
 		LEFT JOIN new_tools t ON t.key_hash = ANY(i.tool_keys)
-		WHERE ni.intent_id IN (SELECT intent_id FROM user_intents)`+filter.sql()+`
+		WHERE ni.intent_id IN (SELECT intent_id FROM user_intents)`+filter.sql()+inWindow+`
 		GROUP BY ni.intent_id, u.name, ag_init.name
 		ORDER BY ni.started_at DESC, ni.intent_id
 		LIMIT $3 OFFSET $4`,
-		userDID, orgID, limit, offset,
+		args...,
 	)
 	if err != nil {
 		return nil, err
@@ -1829,7 +1834,9 @@ func (d *DB) GetInteractionsByAgent(agentDID string, limit, offset int) ([]*Inte
 	return scanInteractionNewRows(rows)
 }
 
-func (d *DB) GetIntentsByOrg(ctx context.Context, orgID string, filter IntentFilter, limit, offset int) ([]*IntentRecord, error) {
+func (d *DB) GetIntentsByOrg(ctx context.Context, orgID string, filter IntentFilter, window TimeWindow, limit, offset int) ([]*IntentRecord, error) {
+	args := []any{orgID, limit, offset}
+	inWindow := window.sql("ni.started_at", &args)
 	rows, err := d.conn.QueryContext(ctx, `
 		SELECT ni.intent_id, ni.initiator_did,
 		       COALESCE(NULLIF(u.name, ''), NULLIF(ag_init.name, ''), NULLIF(ni.initiator_name, ''), ''),
@@ -1852,11 +1859,11 @@ func (d *DB) GetIntentsByOrg(ctx context.Context, orgID string, filter IntentFil
 		LEFT JOIN new_interactions i ON i.intent_id = ni.intent_id
 		LEFT JOIN new_agents a ON a.did = i.interacted_to_did
 		LEFT JOIN new_tools t ON t.key_hash = ANY(i.tool_keys)
-		WHERE ni.organization_id = $1`+filter.sql()+`
+		WHERE ni.organization_id = $1`+filter.sql()+inWindow+`
 		GROUP BY ni.intent_id, u.name, ag_init.name
 		ORDER BY ni.started_at DESC, ni.intent_id
 		LIMIT $2 OFFSET $3`,
-		orgID, limit, offset,
+		args...,
 	)
 	if err != nil {
 		return nil, err

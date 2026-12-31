@@ -978,14 +978,16 @@ Page & { interactionList: Interaction[] }   // note: interactionList, singular
 
 **Auth:** Session + key
 
-**Query:** `page` (page size 10), `filter` = `all` (default), `threats`, `safe` or `failed`
+**Query:** `page`, `pageSize` (default 10, max 100), `filter` = `all` (default), `threats`, `safe` or `failed`, and the intents' start time: `range` = `24h`, `7d`, `30d` or `all` (default), or `from` and `to` as in [Observability](#observability-dates)
 
 **200** `data`
 ```ts
 Page & {                      // total and totalPages follow the filter
   intentsList: IntentSummary[]
   filter: "all" | "threats" | "safe" | "failed"
-  counts: {                   // ignore the filter
+  from?: string               // the dates as sent, only when from and to were used
+  to?: string
+  counts: {                   // within the dates, ignoring the filter
     all: number
     threats: number           // intents with at least one threat
     safe: number
@@ -995,7 +997,7 @@ Page & {                      // total and totalPages follow the filter
 }
 ```
 
-**Errors:** `400` `filter must be threats, safe, failed or all`
+**Errors:** `400` `filter must be threats, safe, failed or all`, or a bad period as in [Observability](#observability-dates)
 
 ### GET /dashboard/v1/user-intents
 
@@ -1944,8 +1946,14 @@ Page & {
 
 | Param | Values |
 |---|---|
-| `range` | `24h` (default), `7d`, `30d`, `all`. Anything else means `24h`. |
+| `range` | `24h` (default), `7d`, `30d`, `all`. |
+| `from`, `to` | `YYYY-MM-DD`, instead of `range`. |
 | `status` | `all` (default), `risk` (elevated or flagged), `flagged`. Anything else means `all`. |
+
+<a id="observability-dates"></a>**Custom dates.** `from` and `to` are UTC days, both included and at most 90 days in all.
+
+- When they are used, `data` repeats them as `from` and `to`, also when it is empty, and the summary's `range` is `custom`.
+- `400` for an unknown `range`, a bad date, only one of the two, `from` after `to`, more than 90 days, or `range` together with `from` or `to`.
 
 **Person filter.** Where an endpoint takes `email` or `userDID`:
 
