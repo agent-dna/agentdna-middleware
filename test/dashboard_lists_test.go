@@ -283,6 +283,51 @@ func TestPlaceholderIDsAreEmpty(t *testing.T) {
 	}
 }
 
+func TestAdminsInObservability(t *testing.T) {
+	e := newObsEmailEnv(t)
+	const ada = "oe-ada@test.local"
+	e.exec(`INSERT INTO new_admins (did, organization_id, name, email) VALUES
+		('oe-ada-1', $1, 'ada', $2), ('oe-ada-2', $1, 'ada', '')`, oeOrg, ada)
+	e.exec(`INSERT INTO new_admins (did, organization_id, name) VALUES ('oe-other-admin', $1, 'eve')`, oeOrg+"-other")
+	t.Cleanup(func() { e.exec(`DELETE FROM new_admins WHERE did = 'oe-other-admin'`) })
+	e.addIntent("oe-ad-1", "oe-ada-1", oeBase)
+	e.addIntent("oe-ad-2", "oe-ada-2", oeBase)
+	e.addIntent("oe-ad-3", "oe-other-admin", oeBase)
+	admin := e.login(oeAdmin)
+
+	var obs struct {
+		UsersList []struct{ UserDID, UserName string }
+	}
+	e.fetch(admin, "/observability-users?range=all&pageSize=1000", &obs)
+	names := map[string]string{}
+	for _, u := range obs.UsersList {
+		names[u.UserDID] = u.UserName
+	}
+	if names["oe-ada-1"] != "ada" || names["oe-ada-2"] != "ada" || names["oe-zed-1"] != "Zed" {
+		t.Errorf("observability-users: %v", names)
+	}
+	if _, ok := names["oe-other-admin"]; ok {
+		t.Error("another org's admin is listed")
+	}
+	// The dashboard opens a listed person by DID or email.
+	for query, want := range map[string]int{"userDID=oe-ada-1": 1, "email=OE-Ada@test.local": 2} {
+		var flow oeUserFlow
+		code, msg, _ := e.fetch(admin, "/observability-user-flow?range=all&"+query, &flow)
+		if code != 200 || len(flow.AgentEdges) != 1 || flow.AgentEdges[0].Count != want {
+			t.Errorf("user-flow %s = %d %q %+v, want %d calls", query, code, msg, flow.AgentEdges, want)
+		}
+	}
+
+	var list struct {
+		UsersList []struct{ UserID string }
+		Total     int
+	}
+	e.fetch(admin, "/users-list?pageSize=100", &list)
+	if list.Total != 7 || len(list.UsersList) != 7 {
+		t.Errorf("users-list has %d of %d, want the 7 org users", len(list.UsersList), list.Total)
+	}
+}
+
 func TestAdminInfoAccess(t *testing.T) {
 	e := newObsEmailEnv(t)
 	const other = oeOrg + "-other"

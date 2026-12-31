@@ -1955,6 +1955,8 @@ Page & {
 - When they are used, `data` repeats them as `from` and `to`, also when it is empty, and the summary's `range` is `custom`.
 - `400` for an unknown `range`, a bad date, only one of the two, `from` after `to`, more than 90 days, or `range` together with `from` or `to`.
 
+**People.** The org's admins count as users here, under each of their DIDs. They are not in `/users-list`.
+
 **Person filter.** Where an endpoint takes `email` or `userDID`:
 
 - Either one covers all of that person's DIDs. `email` wins if both are sent.
