@@ -312,6 +312,28 @@ func TestListPageSizeTies(t *testing.T) {
 	}
 }
 
+func TestThreatsListIsOrgScoped(t *testing.T) {
+	e := newObsEmailEnv(t)
+	clean := func() { e.exec(`DELETE FROM new_interactions WHERE interaction_id = 'oe-other-org-threat'`) }
+	clean()
+	t.Cleanup(clean)
+	e.addIntent("oe-own", "oe-zed-1", oeBase)
+	e.exec(`UPDATE new_interactions SET threat = 1 WHERE intent_id = 'oe-own'`)
+
+	admin := e.login(oeAdmin)
+	type list struct {
+		Total       int
+		ThreatsList []struct{ InteractionID string }
+	}
+	var before, after list
+	e.fetch(admin, "/threats-list?pageSize=100", &before)
+	e.exec(`INSERT INTO new_interactions (interaction_id, intent_id, organization_id, threat) VALUES ('oe-other-org-threat', 'oe-other-intent', 'oe-other-org', 1)`)
+	e.fetch(admin, "/threats-list?pageSize=100", &after)
+	if len(before.ThreatsList) == 0 || !reflect.DeepEqual(before, after) {
+		t.Errorf("another org's threat changed the list:\nbefore %+v\nafter  %+v", before, after)
+	}
+}
+
 func TestPlaceholderIDsAreEmpty(t *testing.T) {
 	e := newObsEmailEnv(t)
 	e.exec(`UPDATE new_org_users SET did = 'default-id' WHERE email = $1`, oePat)

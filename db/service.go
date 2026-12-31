@@ -855,7 +855,8 @@ func (d *DB) GetInteractionsByOrgAndIntent(orgID, intentID string, limit, offset
 func (d *DB) CountThreatsByOrg(orgID string) (int, error) {
 	var total int
 	err := d.conn.QueryRow(
-		`SELECT COUNT(*) FROM new_interactions WHERE threat = 1`,
+		`SELECT COUNT(*) FROM new_interactions WHERE organization_id = $1 AND threat = 1`,
+		orgID,
 	).Scan(&total)
 	return total, err
 }
@@ -872,10 +873,10 @@ func (d *DB) GetThreatsByOrg(orgID string, limit, offset int) ([]*InteractionRec
 		LEFT JOIN threats t ON t.id = ni.threat_id
 		LEFT JOIN threat_codes tc ON tc.code = t.threat_code
 		LEFT JOIN new_intents nint ON nint.intent_id = ni.intent_id
-		WHERE ni.threat = 1
+		WHERE ni.organization_id = $1 AND ni.threat = 1
 		ORDER BY ni.time DESC, ni.interaction_id
-		LIMIT $1 OFFSET $2`,
-		limit, offset,
+		LIMIT $2 OFFSET $3`,
+		orgID, limit, offset,
 	)
 	if err != nil {
 		return nil, err
