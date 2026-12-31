@@ -198,7 +198,7 @@ func TestUserInfoByEmail(t *testing.T) {
 	for _, u := range out.Data.UsersList {
 		got[u.Email] = u.UserID
 	}
-	want := map[string]string{admin: "ui-admin-did", alice: "ui-alice-new", bob: "none"}
+	want := map[string]string{admin: "ui-admin-did", alice: "ui-alice-new", bob: ""}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("users-list email -> userID = %v, want %v", got, want)
 	}

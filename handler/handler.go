@@ -1669,11 +1669,7 @@ func (h *Handler) IntentList(c *gin.Context) {
 		return
 	}
 
-	const pageSize = 10
-	page := 1
-	if p, err := strconv.Atoi(c.Query("page")); err == nil && p > 0 {
-		page = p
-	}
+	page, pageSize := listPage(c, "page", "pageSize")
 	offset := (page - 1) * pageSize
 
 	// filter=threats: intents with at least one incident; filter=safe: none;
@@ -1685,6 +1681,13 @@ func (h *Handler) IntentList(c *gin.Context) {
 		return
 	}
 
+	// range, or from and to: intents started then. Applied in SQL too.
+	period, err := parseListPeriod(c.Request.URL.Query(), time.Now(), "all")
+	if err != nil {
+		c.JSON(http.StatusBadRequest, Response{Status: false, Message: err.Error()})
+		return
+	}
+
 	isAdmin := c.GetBool(CtxIsAdmin)
 	userDID := c.GetString(CtxDID)
 	ctx := c.Request.Context()
@@ -1693,26 +1696,25 @@ func (h *Handler) IntentList(c *gin.Context) {
 
 	var counts db.IntentCounts
 	var intents []*db.IntentRecord
-	var err error
 
 	if isAdmin {
-		counts, err = h.db.IntentCountsByOrg(ctx, orgID)
+		counts, err = h.db.IntentCountsByOrg(ctx, orgID, period.window)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to count intents: %v", err)})
 			return
 		}
-		intents, err = h.db.GetIntentsByOrg(ctx, orgID, filter, pageSize, offset)
+		intents, err = h.db.GetIntentsByOrg(ctx, orgID, filter, period.window, pageSize, offset)
 	} else {
 		if userDID == "" {
 			log.Printf("[IntentList] userDID is empty — user will see 0 intents")
 		}
-		counts, err = h.db.IntentCountsByUser(ctx, userDID, orgID)
+		counts, err = h.db.IntentCountsByUser(ctx, userDID, orgID, period.window)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to count intents: %v", err)})
 			return
 		}
 		log.Printf("[IntentList] user query returned total=%d for userDID=%q orgID=%q", counts.All, userDID, orgID)
-		intents, err = h.db.GetIntentsByUser(ctx, userDID, orgID, filter, pageSize, offset)
+		intents, err = h.db.GetIntentsByUser(ctx, userDID, orgID, filter, period.window, pageSize, offset)
 	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to fetch intents: %v", err)})
@@ -1726,7 +1728,7 @@ func (h *Handler) IntentList(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, Response{
 		Status: true,
-		Data: gin.H{
+		Data: period.addDates(gin.H{
 			"intentsList": h.buildIntentList(intents),
 			"filter":      filterName,
 			"total":       total,
@@ -1734,7 +1736,7 @@ func (h *Handler) IntentList(c *gin.Context) {
 			"pageSize":    pageSize,
 			"totalPages":  (total + pageSize - 1) / pageSize,
 			// Whole scope (org for an admin, the user's intents otherwise),
-			// not affected by filter or page: tab badges and the
+			// within the period, whatever the filter or page: tab badges and the
 			// Incidents Flagged card.
 			"counts": gin.H{
 				"all":       counts.All,
@@ -1743,7 +1745,7 @@ func (h *Handler) IntentList(c *gin.Context) {
 				"incidents": counts.Incidents,
 				"failed":    counts.Failed,
 			},
-		},
+		}),
 	})
 }
 
@@ -1894,11 +1896,7 @@ func (h *Handler) UsersList(c *gin.Context) {
 		return
 	}
 
-	const pageSize = 10
-	page := 1
-	if p, err := strconv.Atoi(c.Query("page")); err == nil && p > 0 {
-		page = p
-	}
+	page, pageSize := listPage(c, "page", "pageSize")
 	offset := (page - 1) * pageSize
 
 	total, err := h.db.CountUsersByOrg(orgID)
@@ -2011,11 +2009,7 @@ func (h *Handler) AgentIntents(c *gin.Context) {
 		return
 	}
 
-	const pageSize = 10
-	page := 1
-	if p, err := strconv.Atoi(c.Query("page")); err == nil && p > 0 {
-		page = p
-	}
+	page, pageSize := listPage(c, "page", "pageSize")
 	offset := (page - 1) * pageSize
 
 	total, err := h.db.CountAgentIntents(agentDID, orgID)
@@ -2050,11 +2044,7 @@ func (h *Handler) UserIntents(c *gin.Context) {
 		return
 	}
 
-	const pageSize = 10
-	page := 1
-	if p, err := strconv.Atoi(c.Query("page")); err == nil && p > 0 {
-		page = p
-	}
+	page, pageSize := listPage(c, "page", "pageSize")
 	offset := (page - 1) * pageSize
 
 	total, err := h.db.CountIntentsByUser(c.Request.Context(), userDID, orgID)
@@ -2063,7 +2053,7 @@ func (h *Handler) UserIntents(c *gin.Context) {
 		return
 	}
 
-	intents, err := h.db.GetIntentsByUser(c.Request.Context(), userDID, orgID, db.IntentFilterAll, pageSize, offset)
+	intents, err := h.db.GetIntentsByUser(c.Request.Context(), userDID, orgID, db.IntentFilterAll, db.TimeWindow{}, pageSize, offset)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to fetch intents: %v", err)})
 		return
@@ -2893,15 +2883,30 @@ func (h *Handler) UserInfo(c *gin.Context) {
 
 // AdminInfo is UserInfo for an admin, addressed by DID in the path. The
 // response has the same shape as /user-info so the profile page can share it.
-
+// Only admins may call it, for themselves or an admin of their own org, and it
+// covers that org only.
 func (h *Handler) AdminInfo(c *gin.Context) {
 	adminID := c.Param("id")
+	orgID := c.GetString(CtxOrgID)
+	if !c.GetBool(CtxIsAdmin) || orgID == "" {
+		c.JSON(http.StatusForbidden, Response{Status: false, Message: "not authorized"})
+		return
+	}
 	if adminID == "" {
 		c.JSON(http.StatusBadRequest, Response{Status: false, Message: "id is required"})
 		return
 	}
 
-	admin, err := h.db.GetAdminDetail(adminID)
+	target, err := h.db.GetAdminByDID(adminID)
+	if err == nil && target.OrganizationID != orgID && !isOwnAdminRecord(c, target) {
+		log.Printf("[AdminInfo] caller=%q refused: admin did=%q is in org %q", c.GetString(CtxDID), adminID, target.OrganizationID)
+		c.JSON(http.StatusForbidden, Response{Status: false, Message: "not authorized"})
+		return
+	}
+	var admin *db.UserInfoRecord
+	if err == nil {
+		admin, err = h.db.GetAdminDetail(adminID, orgID)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		log.Printf("[AdminInfo] no admin did=%q", adminID)
 		c.JSON(http.StatusNotFound, Response{Status: false, Message: "admin not found"})
@@ -2912,12 +2917,19 @@ func (h *Handler) AdminInfo(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: "failed to load admin"})
 		return
 	}
-	h.writeAccountInfo(c.Request.Context(), c, "", adminID, admin, nil)
+	h.writeAccountInfo(c.Request.Context(), c, orgID, adminID, admin, nil)
+}
+
+// isOwnAdminRecord reports whether a is the caller's own admin row, by DID or,
+// for an org user who is an admin through their email, by that email. Such a
+// row may have no organization_id, which login accepts.
+func isOwnAdminRecord(c *gin.Context, a *db.AdminRecord) bool {
+	email := c.GetString(CtxEmail)
+	return a.DID == c.GetString(CtxDID) || (email != "" && a.Email == email)
 }
 
 // writeAccountInfo renders an account's detail record plus its paginated
-// intents, threats, agents and apps. An empty orgID lists them across every
-// org. A non-nil status delivers the account's user.status: the admin
+// intents, threats, agents and apps, all within orgID. A non-nil status delivers the account's user.status: the admin
 // server's is_active, or statusNoDetail when it gave no answer. The queries
 // stop when ctx ends, and the reply is then 504.
 func (h *Handler) writeAccountInfo(ctx context.Context, c *gin.Context, orgID, userID string, user *db.UserInfoRecord, status <-chan any) {
@@ -2945,7 +2957,7 @@ func (h *Handler) writeAccountInfo(ctx context.Context, c *gin.Context, orgID, u
 	// Intents — same scope and per-intent stats as /user-intents, so the
 	// threats below belong to exactly these intents.
 	totalIntents, _ := h.db.CountIntentsByUser(ctx, userID, orgID)
-	intents, err := h.db.GetIntentsByUser(ctx, userID, orgID, db.IntentFilterAll, pageSize, (intentsPage-1)*pageSize)
+	intents, err := h.db.GetIntentsByUser(ctx, userID, orgID, db.IntentFilterAll, db.TimeWindow{}, pageSize, (intentsPage-1)*pageSize)
 	if err != nil {
 		accountInfoError(ctx, c, "intents", err)
 		return
@@ -3049,12 +3061,12 @@ func (h *Handler) writeAccountInfo(ctx context.Context, c *gin.Context, orgID, u
 
 	// Credentials this user presented, from any of their DIDs: the same rule
 	// as the users list on /credential-info, so the two pages agree.
-	totalCredentials, err := h.db.CountCredentialsByUser(ctx, userID)
+	totalCredentials, err := h.db.CountCredentialsByUser(ctx, userID, orgID)
 	if err != nil {
 		accountInfoError(ctx, c, "credentials", err)
 		return
 	}
-	credentials, err := h.db.GetCredentialsByUser(ctx, userID, credentialsPageSize, (credentialsPage-1)*credentialsPageSize)
+	credentials, err := h.db.GetCredentialsByUser(ctx, userID, orgID, credentialsPageSize, (credentialsPage-1)*credentialsPageSize)
 	if err != nil {
 		accountInfoError(ctx, c, "credentials", err)
 		return

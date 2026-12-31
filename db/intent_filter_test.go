@@ -72,7 +72,7 @@ func TestIntentListFilter(t *testing.T) {
 	}
 
 	// Admin: the whole org.
-	c, err := d.IntentCountsByOrg(ctx, org)
+	c, err := d.IntentCountsByOrg(ctx, org, TimeWindow{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func TestIntentListFilter(t *testing.T) {
 		{IntentFilterSafe, 2, 2, []string{"iftest-i5"}, 3},
 		{IntentFilterThreats, 1, 1, []string{"iftest-i2"}, 2},
 	} {
-		rs, err := d.GetIntentsByOrg(ctx, org, tc.f, tc.limit, tc.offset)
+		rs, err := d.GetIntentsByOrg(ctx, org, tc.f, TimeWindow{}, tc.limit, tc.offset)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -111,7 +111,7 @@ func TestIntentListFilter(t *testing.T) {
 	}
 
 	// Org user: only the intents they took part in (i1, i3, i5).
-	c, err = d.IntentCountsByUser(ctx, user, org)
+	c, err = d.IntentCountsByUser(ctx, user, org, TimeWindow{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestIntentListFilter(t *testing.T) {
 		IntentFilterThreats: {"iftest-i1"},
 		IntentFilterSafe:    {"iftest-i3", "iftest-i5"},
 	} {
-		rs, err := d.GetIntentsByUser(ctx, user, org, f, 10, 0)
+		rs, err := d.GetIntentsByUser(ctx, user, org, f, TimeWindow{}, 10, 0)
 		if err != nil {
 			t.Fatal(err)
 		}

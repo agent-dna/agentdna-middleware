@@ -1,9 +1,11 @@
 package handler
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"slices"
 	"sort"
 	"strconv"
@@ -82,26 +84,55 @@ func obsHopKind(from, to string, users map[string]*db.ObsUser, agents map[string
 	return ""
 }
 
-// obsParseRange returns the normalized range label (defaulting to 24h on any
-// unrecognized value) and its cutoff time.
-func obsParseRange(c *gin.Context) (string, time.Time) {
-	r := c.DefaultQuery("range", "24h")
-	if r == "all" {
-		// No lower bound — every interaction ever recorded. time.Time{} (year 1)
-		// sorts before any real interaction timestamp.
-		return "all", time.Time{}
+var errListRange = errors.New("range must be 24h, 7d, 30d or all")
+
+// listPeriod is the time an endpoint's data is limited to: a range counting
+// back from now, or custom dates.
+type listPeriod struct {
+	label    string // the range, or "custom" for dates
+	from, to string // the dates as sent; "" unless custom
+	window   db.TimeWindow
+}
+
+// parseListPeriod reads ?range=24h|7d|30d|all, or ?from=&to= by the rules of
+// /home-metrics (see parseHomePeriod). defaultRange applies when none is given.
+func parseListPeriod(q url.Values, now time.Time, defaultRange string) (listPeriod, error) {
+	rng, from, to := q.Get("range"), q.Get("from"), q.Get("to")
+	if from != "" || to != "" {
+		if rng != "" {
+			return listPeriod{}, errHomeBoth
+		}
+		start, end, err := parseDays(from, to)
+		if err != nil {
+			return listPeriod{}, err
+		}
+		return listPeriod{label: "custom", from: from, to: to, window: db.TimeWindow{Start: start, End: end}}, nil
 	}
-	var d time.Duration
-	switch r {
+	if rng == "" {
+		rng = defaultRange
+	}
+	p := listPeriod{label: rng}
+	switch rng {
+	case "all": // no bounds: every interaction ever recorded
+	case "24h":
+		p.window.Start = now.Add(-24 * time.Hour)
 	case "7d":
-		d = 7 * 24 * time.Hour
+		p.window.Start = now.Add(-7 * 24 * time.Hour)
 	case "30d":
-		d = 30 * 24 * time.Hour
+		p.window.Start = now.Add(-30 * 24 * time.Hour)
 	default:
-		r = "24h"
-		d = 24 * time.Hour
+		return listPeriod{}, errListRange
 	}
-	return r, time.Now().Add(-d)
+	return p, nil
+}
+
+// addDates repeats custom dates in a response's data, so the dashboard can
+// tell which dates the answer is for.
+func (p listPeriod) addDates(data gin.H) gin.H {
+	if p.from != "" {
+		data["from"], data["to"] = p.from, p.to
+	}
+	return data
 }
 
 // obsParseStatus returns "all", "risk" or "flagged" (defaulting to "all").
@@ -149,20 +180,25 @@ func obsSlicePage[T any](items []T, page, pageSize int) []T {
 	return items[start:end]
 }
 
-// obsScope resolves org/admin/DID context common to every observability
-// endpoint. Writes the error response itself and returns ok=false if the org
-// context is missing.
-func (h *Handler) obsScope(c *gin.Context) (orgID string, isAdmin bool, callerDID string, ok bool) {
+// obsScope resolves the org/admin/DID context and the period common to every
+// observability endpoint. Writes the error response itself and returns
+// ok=false if the org context is missing or the range or dates are invalid.
+func (h *Handler) obsScope(c *gin.Context) (orgID string, isAdmin bool, callerDID string, period listPeriod, ok bool) {
 	orgID = c.GetString(CtxOrgID)
 	if orgID == "" {
 		log.Printf("[observability] path=%s rejected — missing org context", c.Request.URL.Path)
 		c.JSON(http.StatusUnauthorized, Response{Status: false, Message: "missing org context"})
-		return "", false, "", false
+		return "", false, "", listPeriod{}, false
+	}
+	period, err := parseListPeriod(c.Request.URL.Query(), time.Now(), "24h")
+	if err != nil {
+		c.JSON(http.StatusBadRequest, Response{Status: false, Message: err.Error()})
+		return "", false, "", listPeriod{}, false
 	}
 	isAdmin, callerDID = c.GetBool(CtxIsAdmin), c.GetString(CtxDID)
 	log.Printf("[observability] path=%s query=%q orgID=%q isAdmin=%v callerDID=%q",
 		c.Request.URL.Path, c.Request.URL.RawQuery, orgID, isAdmin, callerDID)
-	return orgID, isAdmin, callerDID, true
+	return orgID, isAdmin, callerDID, period, true
 }
 
 // obsHopPolicy returns "<code> · <title>" for a flagged/elevated hop, or nil
@@ -206,14 +242,13 @@ type obsContext struct {
 	intentInitiator map[string]string // intent_id -> initiator_did, for every intent touched by the hops above
 }
 
-// loadObsContext fetches hops for the org (for a non-admin, only the intents
+// loadObsContext fetches the org's hops within period (for a non-admin, only the intents
 // any of their DIDs may see), classifies each by registry lookup, drops
 // anything that doesn't pass the status filter or classify as
 // user_agent/agent_app, and resolves the intent-initiator map needed to
 // attribute agent->app hops back to a user.
-func (h *Handler) loadObsContext(c *gin.Context, isAdmin bool, callerDID string) (*obsContext, error) {
+func (h *Handler) loadObsContext(c *gin.Context, period listPeriod, isAdmin bool, callerDID string) (*obsContext, error) {
 	orgID := c.GetString(CtxOrgID)
-	rangeLabel, since := obsParseRange(c)
 	status := obsParseStatus(c)
 
 	var scope []string
@@ -223,7 +258,7 @@ func (h *Handler) loadObsContext(c *gin.Context, isAdmin bool, callerDID string)
 			return nil, fmt.Errorf("fetch caller DIDs: %w", err)
 		}
 	}
-	hops, err := h.db.GetObservabilityHops(orgID, since, isAdmin, scope)
+	hops, err := h.db.GetObservabilityHops(orgID, period.window, isAdmin, scope)
 	if err != nil {
 		return nil, fmt.Errorf("fetch hops: %w", err)
 	}
@@ -239,8 +274,8 @@ func (h *Handler) loadObsContext(c *gin.Context, isAdmin bool, callerDID string)
 	if err != nil {
 		return nil, fmt.Errorf("fetch app registry: %w", err)
 	}
-	log.Printf("[observability] path=%s orgID=%q isAdmin=%v callerDID=%q range=%s(since=%s) status=%s rawHops=%d registrySizes(users=%d,agents=%d,apps=%d)",
-		c.Request.URL.Path, orgID, isAdmin, callerDID, rangeLabel, since.UTC().Format(time.RFC3339), status,
+	log.Printf("[observability] path=%s orgID=%q isAdmin=%v callerDID=%q range=%s(from=%s to=%s) status=%s rawHops=%d registrySizes(users=%d,agents=%d,apps=%d)",
+		c.Request.URL.Path, orgID, isAdmin, callerDID, period.label, period.window.Start.UTC().Format(time.RFC3339), period.window.End.UTC().Format(time.RFC3339), status,
 		len(hops), len(users), len(agents), len(apps))
 
 	octx := &obsContext{orgID: orgID, users: users, agents: agents, apps: apps}
@@ -677,12 +712,11 @@ func computeObsGateStat(hops []*db.ObsHop, result func(code int) string) obsGate
 }
 
 func (h *Handler) ObservabilitySummary(c *gin.Context) {
-	_, isAdmin, callerDID, ok := h.obsScope(c)
+	_, isAdmin, callerDID, period, ok := h.obsScope(c)
 	if !ok {
 		return
 	}
-	rangeLabel, _ := obsParseRange(c)
-	octx, err := h.loadObsContext(c, isAdmin, callerDID)
+	octx, err := h.loadObsContext(c, period, isAdmin, callerDID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to load observability data: %v", err)})
 		return
@@ -700,8 +734,8 @@ func (h *Handler) ObservabilitySummary(c *gin.Context) {
 		appSet[hop.To] = true
 	}
 
-	c.JSON(http.StatusOK, Response{Status: true, Data: gin.H{
-		"range":            rangeLabel,
+	c.JSON(http.StatusOK, Response{Status: true, Data: period.addDates(gin.H{
+		"range":            period.label,
 		"identities":       len(identitySet),
 		"agents":           len(agentSet),
 		"apps":             len(appSet),
@@ -712,17 +746,17 @@ func (h *Handler) ObservabilitySummary(c *gin.Context) {
 			"gate2Cbac":      nil,
 			"gate2Whitelist": computeObsGateStat(octx.agentAppHops, obsWhitelistResult),
 		},
-	}})
+	})})
 }
 
 // ---- 2. GET /dashboard/v1/observability-graph ---------------------------
 
 func (h *Handler) ObservabilityGraph(c *gin.Context) {
-	_, isAdmin, callerDID, ok := h.obsScope(c)
+	_, isAdmin, callerDID, period, ok := h.obsScope(c)
 	if !ok {
 		return
 	}
-	octx, err := h.loadObsContext(c, isAdmin, callerDID)
+	octx, err := h.loadObsContext(c, period, isAdmin, callerDID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to load observability data: %v", err)})
 		return
@@ -788,21 +822,21 @@ func (h *Handler) ObservabilityGraph(c *gin.Context) {
 		appsOut = append(appsOut, gin.H{"appDID": did, "appName": name, "operation": name})
 	}
 
-	c.JSON(http.StatusOK, Response{Status: true, Data: gin.H{
+	c.JSON(http.StatusOK, Response{Status: true, Data: period.addDates(gin.H{
 		"agents":        agentsOut,
 		"apps":          appsOut,
 		"agentAppEdges": buildGateEdges(octx.agentAppHops, true),
-	}})
+	})})
 }
 
 // ---- 3. GET /dashboard/v1/observability-users ---------------------------
 
 func (h *Handler) ObservabilityUsers(c *gin.Context) {
-	_, isAdmin, callerDID, ok := h.obsScope(c)
+	_, isAdmin, callerDID, period, ok := h.obsScope(c)
 	if !ok {
 		return
 	}
-	octx, err := h.loadObsContext(c, isAdmin, callerDID)
+	octx, err := h.loadObsContext(c, period, isAdmin, callerDID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to load observability data: %v", err)})
 		return
@@ -871,19 +905,19 @@ func (h *Handler) ObservabilityUsers(c *gin.Context) {
 		})
 	}
 
-	c.JSON(http.StatusOK, Response{Status: true, Data: gin.H{
+	c.JSON(http.StatusOK, Response{Status: true, Data: period.addDates(gin.H{
 		"usersList":  list,
 		"total":      total,
 		"page":       page,
 		"pageSize":   pageSize,
 		"totalPages": (total + pageSize - 1) / pageSize,
-	}})
+	})})
 }
 
 // ---- 4. GET /dashboard/v1/observability-user-flow -----------------------
 
 func (h *Handler) ObservabilityUserFlow(c *gin.Context) {
-	orgID, isAdmin, callerDID, ok := h.obsScope(c)
+	orgID, isAdmin, callerDID, period, ok := h.obsScope(c)
 	if !ok {
 		return
 	}
@@ -896,7 +930,7 @@ func (h *Handler) ObservabilityUserFlow(c *gin.Context) {
 		return
 	}
 
-	octx, err := h.loadObsContext(c, isAdmin, callerDID)
+	octx, err := h.loadObsContext(c, period, isAdmin, callerDID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to load observability data: %v", err)})
 		return
@@ -966,18 +1000,18 @@ func (h *Handler) ObservabilityUserFlow(c *gin.Context) {
 		})
 	}
 
-	c.JSON(http.StatusOK, Response{Status: true, Data: f.addEmailFields(gin.H{
+	c.JSON(http.StatusOK, Response{Status: true, Data: period.addDates(f.addEmailFields(gin.H{
 		"userDID":        f.userDID,
 		"agentEdges":     buildGateEdges(userAgentForUser, false),
 		"agentAppEdges":  buildGateEdges(agentAppForUser, true),
 		"involvedAgents": involvedAgents,
-	})})
+	}))})
 }
 
 // ---- 4b. GET /dashboard/v1/observability-agent-flow ----------------------
 
 func (h *Handler) ObservabilityAgentFlow(c *gin.Context) {
-	orgID, isAdmin, callerDID, ok := h.obsScope(c)
+	orgID, isAdmin, callerDID, period, ok := h.obsScope(c)
 	if !ok {
 		return
 	}
@@ -997,7 +1031,7 @@ func (h *Handler) ObservabilityAgentFlow(c *gin.Context) {
 		return
 	}
 
-	octx, err := h.loadObsContext(c, isAdmin, callerDID)
+	octx, err := h.loadObsContext(c, period, isAdmin, callerDID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to load observability data: %v", err)})
 		return
@@ -1178,13 +1212,13 @@ func (h *Handler) ObservabilityAgentFlow(c *gin.Context) {
 	if peerDID != "" {
 		peerDIDOut = peerDID
 	}
-	c.JSON(http.StatusOK, Response{Status: true, Data: f.addEmailFields(gin.H{
+	c.JSON(http.StatusOK, Response{Status: true, Data: period.addDates(f.addEmailFields(gin.H{
 		"userDID":  f.userDID,
 		"agentDID": agentDID,
 		"peerDID":  peerDIDOut,
 		"peers":    peersOut,
 		"apps":     appsOut,
-	})})
+	}))})
 }
 
 // ---- 4c. GET /dashboard/v1/observability-app-flow ------------------------
@@ -1196,7 +1230,7 @@ func (h *Handler) ObservabilityAgentFlow(c *gin.Context) {
 // (never messages it directly) still appears in peers[] via intentsCount,
 // but with count: 0, direct: null, outcome: "allowed".
 func (h *Handler) ObservabilityAppFlow(c *gin.Context) {
-	_, isAdmin, callerDID, ok := h.obsScope(c)
+	_, isAdmin, callerDID, period, ok := h.obsScope(c)
 	if !ok {
 		return
 	}
@@ -1208,7 +1242,7 @@ func (h *Handler) ObservabilityAppFlow(c *gin.Context) {
 		return
 	}
 
-	octx, err := h.loadObsContext(c, isAdmin, callerDID)
+	octx, err := h.loadObsContext(c, period, isAdmin, callerDID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to load observability data: %v", err)})
 		return
@@ -1398,20 +1432,20 @@ func (h *Handler) ObservabilityAppFlow(c *gin.Context) {
 	if peerDID != "" {
 		peerDIDOut = peerDID
 	}
-	c.JSON(http.StatusOK, Response{Status: true, Data: gin.H{
+	c.JSON(http.StatusOK, Response{Status: true, Data: period.addDates(gin.H{
 		"appDID":     appDID,
 		"agentDID":   agentDID,
 		"peerDID":    peerDIDOut,
 		"peers":      peersOut,
 		"users":      usersOut,
 		"usersTotal": usersTotal,
-	}})
+	})})
 }
 
 // ---- 5. GET /dashboard/v1/observability-intents -------------------------
 
 func (h *Handler) ObservabilityIntents(c *gin.Context) {
-	orgID, isAdmin, callerDID, ok := h.obsScope(c)
+	orgID, isAdmin, callerDID, period, ok := h.obsScope(c)
 	if !ok {
 		return
 	}
@@ -1432,7 +1466,7 @@ func (h *Handler) ObservabilityIntents(c *gin.Context) {
 		return
 	}
 
-	octx, err := h.loadObsContext(c, isAdmin, callerDID)
+	octx, err := h.loadObsContext(c, period, isAdmin, callerDID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to load observability data: %v", err)})
 		return
@@ -1580,13 +1614,13 @@ func (h *Handler) ObservabilityIntents(c *gin.Context) {
 		})
 	}
 
-	c.JSON(http.StatusOK, Response{Status: true, Data: f.addEmailFields(gin.H{
+	c.JSON(http.StatusOK, Response{Status: true, Data: period.addDates(f.addEmailFields(gin.H{
 		"intentsList": list,
 		"total":       total,
 		"page":        page,
 		"pageSize":    pageSize,
 		"totalPages":  (total + pageSize - 1) / pageSize,
-	})})
+	}))})
 }
 
 // ---- 6. GET /dashboard/v1/observability-paths ---------------------------
@@ -1671,7 +1705,7 @@ func (h *Handler) obsFullIntentDetail(intentID, title string) gin.H {
 }
 
 func (h *Handler) ObservabilityPaths(c *gin.Context) {
-	orgID, isAdmin, callerDID, ok := h.obsScope(c)
+	orgID, isAdmin, callerDID, period, ok := h.obsScope(c)
 	if !ok {
 		return
 	}
@@ -1687,7 +1721,7 @@ func (h *Handler) ObservabilityPaths(c *gin.Context) {
 		return
 	}
 
-	octx, err := h.loadObsContext(c, isAdmin, callerDID)
+	octx, err := h.loadObsContext(c, period, isAdmin, callerDID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, Response{Status: false, Message: fmt.Sprintf("failed to load observability data: %v", err)})
 		return
@@ -1960,11 +1994,11 @@ func (h *Handler) ObservabilityPaths(c *gin.Context) {
 		})
 	}
 
-	c.JSON(http.StatusOK, Response{Status: true, Data: gin.H{
+	c.JSON(http.StatusOK, Response{Status: true, Data: period.addDates(gin.H{
 		"pathsList":  list,
 		"total":      total,
 		"page":       page,
 		"pageSize":   pageSize,
 		"totalPages": (total + pageSize - 1) / pageSize,
-	}})
+	})})
 }
