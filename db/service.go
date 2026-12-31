@@ -643,7 +643,7 @@ func (d *DB) GetIntentsByUser(ctx context.Context, userDID, orgID string, filter
 		LEFT JOIN new_tools t ON t.key_hash = ANY(i.tool_keys)
 		WHERE ni.intent_id IN (SELECT intent_id FROM user_intents)`+filter.sql()+`
 		GROUP BY ni.intent_id, u.name, ag_init.name
-		ORDER BY ni.started_at DESC
+		ORDER BY ni.started_at DESC, ni.intent_id
 		LIMIT $3 OFFSET $4`,
 		userDID, orgID, limit, offset,
 	)
@@ -768,7 +768,7 @@ func (d *DB) GetUsersByOrg(orgID string, limit, offset int) ([]*UserDetailRecord
 		LEFT JOIN new_interactions i ON i.intent_id = ni.intent_id
 		WHERE u.organization_id = $1
 		GROUP BY u.did, u.email, u.created_at, u.agent_access_list
-		ORDER BY u.did
+		ORDER BY u.did, u.email
 		LIMIT $2 OFFSET $3`,
 		orgID, limit, offset,
 	)
@@ -783,6 +783,9 @@ func (d *DB) GetUsersByOrg(orgID string, limit, offset int) ([]*UserDetailRecord
 		if err := rows.Scan(&r.UserDID, &r.Email, &r.UserName, &r.CreatedAt,
 			&r.TotalIntents, &r.TotalThreats, &r.AccessAgentCount); err != nil {
 			return nil, err
+		}
+		if IsPlaceholderDID(r.UserDID) {
+			r.UserDID = ""
 		}
 		result = append(result, r)
 	}
@@ -1851,7 +1854,7 @@ func (d *DB) GetIntentsByOrg(ctx context.Context, orgID string, filter IntentFil
 		LEFT JOIN new_tools t ON t.key_hash = ANY(i.tool_keys)
 		WHERE ni.organization_id = $1`+filter.sql()+`
 		GROUP BY ni.intent_id, u.name, ag_init.name
-		ORDER BY ni.started_at DESC
+		ORDER BY ni.started_at DESC, ni.intent_id
 		LIMIT $2 OFFSET $3`,
 		orgID, limit, offset,
 	)
@@ -1933,7 +1936,7 @@ func (d *DB) GetAgentIntents(agentDID, orgID string, limit, offset int) ([]*Inte
 		  AND EXISTS (SELECT 1 FROM new_interactions ai
 		              WHERE ai.intent_id = ni.intent_id AND ai.initiator_did = $1)
 		GROUP BY ni.intent_id, u.name, ag_init.name
-		ORDER BY ni.started_at DESC
+		ORDER BY ni.started_at DESC, ni.intent_id
 		LIMIT $3 OFFSET $4`,
 		agentDID, orgID, limit, offset,
 	)

@@ -1669,11 +1669,7 @@ func (h *Handler) IntentList(c *gin.Context) {
 		return
 	}
 
-	const pageSize = 10
-	page := 1
-	if p, err := strconv.Atoi(c.Query("page")); err == nil && p > 0 {
-		page = p
-	}
+	page, pageSize := listPage(c, "page", "pageSize")
 	offset := (page - 1) * pageSize
 
 	// filter=threats: intents with at least one incident; filter=safe: none;
@@ -1894,11 +1890,7 @@ func (h *Handler) UsersList(c *gin.Context) {
 		return
 	}
 
-	const pageSize = 10
-	page := 1
-	if p, err := strconv.Atoi(c.Query("page")); err == nil && p > 0 {
-		page = p
-	}
+	page, pageSize := listPage(c, "page", "pageSize")
 	offset := (page - 1) * pageSize
 
 	total, err := h.db.CountUsersByOrg(orgID)
@@ -2011,11 +2003,7 @@ func (h *Handler) AgentIntents(c *gin.Context) {
 		return
 	}
 
-	const pageSize = 10
-	page := 1
-	if p, err := strconv.Atoi(c.Query("page")); err == nil && p > 0 {
-		page = p
-	}
+	page, pageSize := listPage(c, "page", "pageSize")
 	offset := (page - 1) * pageSize
 
 	total, err := h.db.CountAgentIntents(agentDID, orgID)
@@ -2050,11 +2038,7 @@ func (h *Handler) UserIntents(c *gin.Context) {
 		return
 	}
 
-	const pageSize = 10
-	page := 1
-	if p, err := strconv.Atoi(c.Query("page")); err == nil && p > 0 {
-		page = p
-	}
+	page, pageSize := listPage(c, "page", "pageSize")
 	offset := (page - 1) * pageSize
 
 	total, err := h.db.CountIntentsByUser(c.Request.Context(), userDID, orgID)

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -97,6 +98,79 @@ func (l oeIntentList) ids() []string {
 		ids = append(ids, i.IntentID)
 	}
 	return ids
+}
+
+func TestListPageSize(t *testing.T) {
+	e := newObsEmailEnv(t)
+	for i := range 12 {
+		e.addIntent(fmt.Sprintf("oe-ps-%02d", i), "oe-admin-did", oeBase) // all at the same time
+		e.exec(`INSERT INTO new_org_users (email, organization_id, did) VALUES ($1, $2, 'none')`, fmt.Sprintf("oe-ps-%02d@test.local", i), oeOrg)
+	}
+	admin := e.login(oeAdmin)
+	for path, total := range map[string]int{
+		"/intent-list?":  18,
+		"/users-list?":   19,
+		"/user-intents?": 12,
+		"/agent-intents?agentDID=" + oeAgentX + "&": 15, // X calls on in n1, n2, m1 and these 12
+	} {
+		for query, size := range map[string]int{"": 10, "pageSize=5": 5, "pageSize=100": 100, "pageSize=500": 100, "pageSize=0": 10, "pageSize=x": 10} {
+			seen := map[string]bool{}
+			pages := (total + size - 1) / size
+			for p := 1; p <= pages; p++ {
+				var got struct {
+					Total, PageSize, TotalPages int
+					IntentsList                 []struct{ IntentID string }
+					UsersList                   []struct{ Email string }
+				}
+				e.fetch(admin, fmt.Sprintf("%s%s&page=%d", path, query, p), &got)
+				if got.Total != total || got.PageSize != size || got.TotalPages != pages {
+					t.Errorf("%s%s page %d = total %d size %d pages %d, want %d %d %d", path, query, p, got.Total, got.PageSize, got.TotalPages, total, size, pages)
+				}
+				for _, i := range got.IntentsList {
+					seen[i.IntentID] = true
+				}
+				for _, u := range got.UsersList {
+					seen[u.Email] = true
+				}
+			}
+			if len(seen) != total { // a row on two pages means another is on none
+				t.Errorf("%s%s: %d different rows over %d pages, want %d", path, query, len(seen), pages, total)
+			}
+		}
+	}
+}
+
+func TestPlaceholderIDsAreEmpty(t *testing.T) {
+	e := newObsEmailEnv(t)
+	e.exec(`UPDATE new_org_users SET did = 'default-id' WHERE email = $1`, oePat)
+	e.exec(`INSERT INTO new_admins (did, organization_id) VALUES ('default-id', $1)`, oeOrg)
+	e.addIntent("oe-ph-1", "default-id", oeBase)
+	admin := e.login(oeAdmin)
+
+	var list struct {
+		UsersList []struct{ UserID, Email string }
+	}
+	e.fetch(admin, "/users-list?pageSize=100", &list)
+	ids := map[string]string{}
+	for _, u := range list.UsersList {
+		ids[u.Email] = u.UserID
+	}
+	if ids[oePat] != "" || ids[oeBob] != "" || ids[oeZed] != "oe-zed-1" {
+		t.Errorf("users-list IDs: %v", ids)
+	}
+	for _, email := range []string{oePat, oeBob} {
+		var info struct{ User struct{ UserID string } }
+		if code, msg, _ := e.fetch(admin, "/user-info?email="+url.QueryEscape(email), &info); code != 200 || info.User.UserID != "" {
+			t.Errorf("user-info %s = %d %q, userID %q", email, code, msg, info.User.UserID)
+		}
+	}
+	var obs struct{ UsersList []struct{ UserDID string } }
+	e.fetch(admin, "/observability-users?range=all&pageSize=1000", &obs)
+	for _, u := range obs.UsersList {
+		if db.IsPlaceholderDID(u.UserDID) {
+			t.Errorf("observability-users has userDID %q", u.UserDID)
+		}
+	}
 }
 
 func TestAdminInfoAccess(t *testing.T) {

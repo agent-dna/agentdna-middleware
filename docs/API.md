@@ -1003,7 +1003,7 @@ The caller's own intents, also for an admin.
 
 **Auth:** Session + key
 
-**Query:** `page` (page size 10)
+**Query:** `page`, `pageSize` (default 10, max 100)
 
 **200** `data`
 ```ts
@@ -1288,7 +1288,7 @@ Page & { interactionsList: Interaction[] }
 
 **Auth:** Session + key
 
-**Query:** `agentDID` (required), `page` (page size 10)
+**Query:** `agentDID` (required), `page`, `pageSize` (default 10, max 100)
 
 **200** `data`
 ```ts
@@ -1379,13 +1379,13 @@ Every user in the org, for any caller.
 
 **Auth:** Session + key
 
-**Query:** `page` (page size 10)
+**Query:** `page`, `pageSize` (default 10, max 100)
 
 **200** `data`
 ```ts
 Page & {
   usersList: {
-    userID: string               // DID
+    userID: string               // DID, "" when the user has none yet
     email: string                // pass to /user-info
     userName: string
     createdAt: Time
