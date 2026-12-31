@@ -150,15 +150,15 @@ func TestHomeReport(t *testing.T) {
 	}
 	intent("hr-i-a", "hr-u-a", org, "2026-12-01T00:00:00Z") // exactly at start
 	hop("a1", "hr-i-a", "hr-u-a", "hr-ag-1", org, "2026-12-01T00:00:00Z", 1001)
-	call("a2", "hr-i-a", "hr-ag-1", "1", "GET https://one.hr.test/v1", "2026-12-01T10:00:00Z", 3101)
+	call("a2", "hr-i-a", "hr-ag-1", "1", "GET https://one.hr.test/v1", "2026-12-01T10:00:00Z", 3103)
 	call("a3", "hr-i-a", "hr-ag-1", "2", "https://two.hr.test/v1", "2026-12-01T10:00:01Z", -1)
 	intent("hr-i-b", "hr-u-b", org, "2026-12-02T23:59:59Z")
 	hop("b1", "hr-i-b", "hr-u-b", "hr-ag-1", org, "2026-12-02T23:59:58Z", 0)
 	for i := range 14 { // two more than the per-list limit
 		hop(fmt.Sprintf("b2%02d", i), "hr-i-b", "hr-ag-1", "hr-ag-2", org, fmt.Sprintf("2026-12-02T12:00:%02dZ", i), 2002)
 	}
-	hop("b3", "hr-i-b", "hr-server", "hr-ag-2", org, "2026-12-02T12:30:00Z", 9103)
-	call("b4", "hr-i-b", "hr-ag-2", "1", "https://one.hr.test/v2", "2026-12-02T12:31:00Z", 9103)
+	hop("b3", "hr-i-b", "hr-server", "hr-ag-2", org, "2026-12-02T12:30:00Z", 9102)
+	call("b4", "hr-i-b", "hr-ag-2", "1", "https://one.hr.test/v2", "2026-12-02T12:31:00Z", 9102)
 	call("b-end", "hr-i-b", "hr-ag-1", "1", "https://three.hr.test/", "2026-12-03T00:00:00Z", 1001) // at end: outside
 	intent("hr-i-late", "hr-u-b", org, "2026-12-03T00:00:00Z")
 	intent("hr-i-old", "hr-u-a", org, "2026-11-29T00:00:00Z")
@@ -249,19 +249,19 @@ func TestHomeReport(t *testing.T) {
 		if !reflect.DeepEqual(inc.ByCheck, want) {
 			t.Errorf("byCheck = %v, want %v", inc.ByCheck, want)
 		}
-		// 2002 isn't in error_code.json. 0, 1001 and 3101 tie at 1: lowest code first.
+		// 2002 isn't in error_code.json. 0, 1001 and 3103 tie at 1: lowest code first.
 		var top []string
 		for _, e := range inc.TopErrors {
 			top = append(top, fmt.Sprintf("%d %s %s %d", e.Code, e.Title, e.Severity, e.Count))
 		}
-		if want := []string{"2002 Unknown Error low 14", "9103 Transport Failed high 2", "0 Unknown Error low 1", "1001 Whitelist Error critical 1"}; !reflect.DeepEqual(top, want) {
+		if want := []string{"2002 Unknown Error low 14", "9102 Unrecognized Response medium 2", "0 Unknown Error low 1", "1001 Whitelist Error critical 1"}; !reflect.DeepEqual(top, want) {
 			t.Errorf("topErrors = %q, want %q", top, want)
 		}
 		if n := len(rep.Timeline); n != 2 || rep.Timeline[0].Safe != 1 || rep.Timeline[0].Cbac != 1 || rep.Timeline[1].Grade != 14 {
 			t.Errorf("timeline = %+v", rep.Timeline)
 		}
 		// Newest 12: b1, b4, b3 and nine of 2002. Plus three more of 2002 (its
-		// own newest 12) and a1 (1001). 3101 isn't a top error.
+		// own newest 12) and a1 (1001). 3103 isn't a top error.
 		seen := map[string]int{}
 		for i, l := range rep.LatestIncidents {
 			seen[l.InteractionID]++

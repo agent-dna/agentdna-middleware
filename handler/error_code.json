@@ -16,31 +16,31 @@
   { "code": 5107, "title": "Stale key still in use", "severity": "Low", "description": "A key revoked at offboarding is still in an agent's config and keeps failing" },
   { "code": 5108, "title": "Key never rotated", "severity": "Low", "description": "A SOC 2 key-rotation finding, backed by evidence from real runs" },
   
-  { "code": 3001, "title": "Intent Missing", "severity": "Medium", "description": "Denied: the call has no intent ID or no user query" },
-  { "code": 3002, "title": "Intent Mismatch", "severity": "High", "description": "Denied: the intent ID is already bound to another query or agent" },
-  { "code": 3003, "title": "Intent Expired", "severity": "Medium", "description": "Denied: the intent's grants have expired" },
+  { "code": 3001, "title": "Intent Missing", "severity": "Low", "description": "Denied: the call has no intent ID or no user query" },
+  { "code": 3002, "title": "Intent Mismatch", "severity": "Critical", "description": "Denied: the intent ID is already bound to another query or agent" },
+  { "code": 3003, "title": "Intent Expired", "severity": "Low", "description": "Denied: the intent's grants have expired" },
   { "code": 3004, "title": "Intent Parse Failed", "severity": "Medium", "description": "Denied: the user query could not be parsed, so nothing was granted" },
   { "code": 3005, "title": "Unknown Tool", "severity": "Medium", "description": "Denied: the tool is not in the agent's active catalog" },
   { "code": 3006, "title": "Unknown Argument", "severity": "Medium", "description": "Denied: an argument is neither a resource nor free text" },
   { "code": 3007, "title": "Resource Normalization Failed", "severity": "Medium", "description": "Denied: a resource value has no canonical form" },
-  { "code": 3008, "title": "No Resource", "severity": "Medium", "description": "Denied: the call names no value for any resource argument" },
-  { "code": 3009, "title": "No Active Policy", "severity": "Medium", "description": "Denied: the agent has no active policy version" },
-  { "code": 3010, "title": "Interaction ID Reused", "severity": "High", "description": "Denied: the interaction ID already has a decision" },
-  { "code": 3011, "title": "Interaction ID Missing", "severity": "Medium", "description": "Denied: the call has no interaction ID" },
-  { "code": 3012, "title": "Resource Omitted", "severity": "Medium", "description": "Denied: a resource argument has no value and no default, so its target is unknown" },
+  { "code": 3008, "title": "No Resource", "severity": "Low", "description": "Denied: the call names no value for any resource argument" },
+  { "code": 3009, "title": "No Active Policy", "severity": "Critical", "description": "Denied: the agent has no active policy version" },
+  { "code": 3010, "title": "Interaction ID Reused", "severity": "Critical", "description": "Denied: the interaction ID already has a decision" },
+  { "code": 3011, "title": "Interaction ID Missing", "severity": "Low", "description": "Denied: the call has no interaction ID" },
+  { "code": 3012, "title": "Resource Omitted", "severity": "Low", "description": "Denied: a resource argument has no value and no default, so its target is unknown" },
 
-  { "code": 3101, "title": "Policy Deny Rule (Pattern)", "severity": "High", "description": "Denied: a pattern deny rule in the policy matches a resource" },
-  { "code": 3102, "title": "Policy Deny Rule (Exact)", "severity": "High", "description": "Denied: an exact deny rule in the policy matches a resource" },
-  { "code": 3103, "title": "Not Granted by Intent", "severity": "High", "description": "Denied: the user's intent holds no grant for the resource" },
-  { "code": 3105, "title": "Out of Policy Scope", "severity": "High", "description": "Denied: no allow rule in the policy covers the resource" },
+  { "code": 3101, "title": "Policy Deny Rule (Pattern)", "severity": "Critical", "description": "Denied: a pattern deny rule in the policy matches a resource" },
+  { "code": 3102, "title": "Policy Deny Rule (Exact)", "severity": "Critical", "description": "Denied: an exact deny rule in the policy matches a resource" },
+  { "code": 3103, "title": "Not Granted by Intent", "severity": "Medium", "description": "Denied: the user's intent holds no grant for the resource" },
+  { "code": 3105, "title": "Out of Policy Scope", "severity": "Medium", "description": "Denied: no allow rule in the policy covers the resource" },
 
   { "code": 3204, "title": "Semantic Check Error", "severity": "Medium", "description": "Denied: the semantic judge failed, timed out or gave an invalid answer" },
-  { "code": 3205, "title": "Task Misaligned", "severity": "High", "description": "Denied: the semantic judge rated the call too risky for the user's task" },
+  { "code": 3205, "title": "Task Misaligned", "severity": "Critical", "description": "Denied: the semantic judge rated the call too risky for the user's task" },
 
   { "code": 3301, "title": "Allowed: No Free Text", "severity": "Warning", "description": "Allowed: every resource is granted and there was no free text to check" },
   { "code": 3302, "title": "Allowed: Free Text Passed", "severity": "Warning", "description": "Allowed: every resource is granted and every free-text check passed" },
 
-  { "code": 3401, "title": "Audit Failed", "severity": "High", "description": "Denied: every check passed, but the audit record could not be written" },
+  { "code": 3401, "title": "Audit Failed", "severity": "Critical", "description": "Denied: every check passed, but the audit record could not be written" },
 
   { "code": 3201, "title": "Tier 1: Gap Allow", "severity": "Warning", "description": "Coverage gap found; request allowed by default" },
   { "code": 3202, "title": "Tier 1: Gap Deny", "severity": "Medium", "description": "Coverage gap found; request denied by default" },
@@ -57,11 +57,11 @@
   { "code": 4001, "title": "MCP Tool Exec Error", "severity": "High", "description": "Tool execution failed via MCP" },
   { "code": 4002, "title": "MCP Tool Exec Error-2", "severity": "High", "description": "Tool execution failed via MCP" },
 
-  { "code": 9001, "title": "CBAC Internal Error", "severity": "High", "description": "The CBAC service raised an unhandled exception before reaching a decision" },
-  { "code": 9101, "title": "No Service Configured", "severity": "High", "description": "No cbac_url configured for this environment" },
-  { "code": 9102, "title": "Unrecognized Response", "severity": "High", "description": "CBAC returned a 200 with no usable decision" },
-  { "code": 9103, "title": "Transport Failed", "severity": "High", "description": "Failed to reach the CBAC service" },
-  { "code": 9104, "title": "Verdict Without Code", "severity": "High", "description": "CBAC returned a decision with no incident code" }
+  { "code": 9001, "title": "CBAC Internal Error", "severity": "Critical", "description": "The CBAC service raised an unhandled exception before reaching a decision" },
+  { "code": 9101, "title": "No Service Configured", "severity": "Critical", "description": "No cbac_url configured for this environment" },
+  { "code": 9102, "title": "Unrecognized Response", "severity": "Medium", "description": "CBAC returned a 200 with no usable decision" },
+  { "code": 9103, "title": "Transport Failed", "severity": "Critical", "description": "Failed to reach the CBAC service" },
+  { "code": 9104, "title": "Verdict Without Code", "severity": "Medium", "description": "CBAC returned a decision with no incident code" }
 
 
 ]
